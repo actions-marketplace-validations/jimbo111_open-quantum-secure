@@ -1,13 +1,10 @@
 package syft
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/engines"
@@ -79,18 +76,13 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 		"-q",
 	}
 
-	var stderrBuf bytes.Buffer
-	cmd := exec.CommandContext(ctx, e.binaryPath, args...)
-	cmd.Stderr = &stderrBuf
-
-	if err := cmd.Run(); err != nil {
+	if stderrMsg, err := engines.RunSubprocessNoStdout(ctx, e.binaryPath, args...); err != nil {
 		// Propagate context cancellation instead of raw exec error.
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("syft: %w", ctx.Err())
 		}
-		msg := strings.TrimSpace(stderrBuf.String())
-		if msg != "" {
-			return nil, fmt.Errorf("syft run: %w: %s", err, msg)
+		if stderrMsg != "" {
+			return nil, fmt.Errorf("syft run: %w: %s", err, stderrMsg)
 		}
 		return nil, fmt.Errorf("syft run: %w", err)
 	}
@@ -183,24 +175,9 @@ func purlNamespace(purl string) string {
 
 // findBinary locates the syft binary.
 func (e *Engine) findBinary(extraDirs []string) string {
-	for _, dir := range extraDirs {
-		p := filepath.Join(dir, "syft")
-		if isExecutable(p) {
-			return p
-		}
-	}
-
-	if p, err := exec.LookPath("syft"); err == nil {
-		return p
-	}
-
-	return ""
+	return engines.FindBinary(extraDirs, "syft")
 }
 
 func isExecutable(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return !info.IsDir() && info.Mode()&0111 != 0
+	return engines.IsExecutable(path)
 }

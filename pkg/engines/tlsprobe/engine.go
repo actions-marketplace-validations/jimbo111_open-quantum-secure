@@ -7,8 +7,7 @@ package tlsprobe
 import (
 	"context"
 	"fmt"
-	"os"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/engines"
@@ -53,8 +52,24 @@ func (e *Engine) Version() string { return "embedded" }
 
 // Scan probes each target in opts.TLSTargets and returns findings for
 // quantum-vulnerable cryptography observed in TLS handshakes.
-// If TLSTargets is empty, returns nil immediately (self-gating).
+// If TLSTargets is empty or opts.NoNetwork is true, returns nil immediately.
+//
+// Scan is a phase coordinator. The actual probing logic lives in phases.go:
+//
+//  1. runInitialProbes  — parallel TLS handshakes (Sprint 1 baseline)
+//  2. runDeepProbe      — per-group ClientHello probing (Sprint 7, optional)
+//  3. runEnumeration    — group/sig-alg/preference enum (Sprint 8, optional)
+//  4. runTLS12Fallback  — downgrade-vulnerability check (Sprint 9, default-on)
+//  5. collectFindings   — aggregation + stderr summary
+//
+// Per-target probe budget (probesUsedPerTarget) is shared between phases 3
+// and 4 so they can collectively respect maxProbes. Default 30 guards
+// against the ~39-probe worst case (1 initial + 6 deep + 13 group-enum +
+// 17 sigalg + 2 preference + 1 tls12).
 func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings.UnifiedFinding, error) {
+	if opts.NoNetwork {
+		return nil, nil
+	}
 	if len(opts.TLSTargets) == 0 {
 		return nil, nil
 	}
@@ -72,55 +87,36 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 		DenyPrivate: opts.TLSDenyPrivate,
 		Timeout:     timeout,
 		CACertPath:  opts.TLSCACert,
+		DetectECH:   opts.TLSDetectECH,
 	}
 
-	// Probe targets in parallel with bounded concurrency.
 	sem := make(chan struct{}, defaultConcurrency)
-	results := make([]ProbeResult, len(opts.TLSTargets))
-	var wg sync.WaitGroup
 
-	for i, target := range opts.TLSTargets {
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Add(1)
-		go func(idx int, t string) {
-			defer wg.Done()
-			sem <- struct{}{}        // acquire
-			defer func() { <-sem }() // release
-			results[idx] = probeFn(ctx, t, probeOpts)
-		}(i, target)
-	}
-	wg.Wait()
+	results := runInitialProbes(ctx, opts.TLSTargets, probeOpts, sem)
 
-	// Collect findings and track errors.
-	var allFindings []findings.UnifiedFinding
-	var reachable, unreachable int
-
-	for _, r := range results {
-		if r.Error != nil {
-			unreachable++
-			fmt.Fprintf(os.Stderr, "WARNING: tls-probe: %s: %v\n", r.Target, r.Error)
-			continue
-		}
-		reachable++
-
-		// Emit cert verification warning if verification failed in default mode.
-		if !opts.TLSInsecure && r.VerifyError != "" {
-			fmt.Fprintf(os.Stderr, "WARNING: tls-probe: %s: certificate verification failed: %s\n", r.Target, r.VerifyError)
-		}
-
-		allFindings = append(allFindings, observationToFindings(r)...)
+	if opts.DeepProbe {
+		runDeepProbe(ctx, results, timeout, opts.Verbose)
 	}
 
-	// Summary to stderr.
-	fmt.Fprintf(os.Stderr, "TLS Probe: probed %d target(s) — %d reachable, %d unreachable\n",
-		len(opts.TLSTargets), reachable, unreachable)
+	maxProbes := opts.MaxProbesPerTarget
+	if maxProbes == 0 {
+		maxProbes = 30
+	}
+	probesUsedPerTarget := initialProbeBudget(len(results), opts.DeepProbe)
 
-	// If ALL targets are unreachable and user explicitly provided targets, return error.
-	if reachable == 0 && unreachable > 0 {
-		return allFindings, fmt.Errorf("tls-probe: all %d target(s) unreachable", unreachable)
+	if opts.EnumerateGroups || opts.EnumerateSigAlgs || opts.DetectServerPreference {
+		runEnumeration(ctx, results, opts, timeout, sem, probesUsedPerTarget, maxProbes)
 	}
 
-	return allFindings, nil
+	if !opts.SkipTLS12Fallback {
+		runTLS12Fallback(ctx, results, opts, timeout, sem, probesUsedPerTarget, maxProbes, probeOpts.DenyPrivate)
+	}
+
+	return collectFindings(results, opts, len(opts.TLSTargets))
+}
+
+// joinModes concatenates Sprint 8 enumeration mode names with "+".
+// Example: joinModes([]string{"groups", "preference"}) → "groups+preference".
+func joinModes(modes []string) string {
+	return strings.Join(modes, "+")
 }

@@ -8,9 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/engines"
 	"github.com/jimbo111/open-quantum-secure/pkg/findings"
@@ -48,13 +49,45 @@ type rawMetaVar struct {
 	Text string `json:"text"`
 }
 
+// UnmarshalJSON accepts both metaVariables shapes: the real ast-grep CLI
+// (>=0.12) nests single captures under a "single" key —
+// {"single": {"BITS": {"text": "2048", ...}}, "multi": {...}, "transformed": {...}}
+// — while older fixtures (and this package's earlier tests) used a flat
+// {"BITS": {"text": "2048"}} map. Without the nested branch every capture is
+// silently dropped against the real CLI, killing algorithm/key-size
+// extraction. "multi" and "transformed" captures are intentionally ignored.
+func (mv *rawMetaVars) UnmarshalJSON(data []byte) error {
+	var nested struct {
+		Single map[string]rawMetaVar `json:"single"`
+	}
+	if err := json.Unmarshal(data, &nested); err == nil && nested.Single != nil {
+		*mv = nested.Single
+		return nil
+	}
+	var flat map[string]rawMetaVar
+	if err := json.Unmarshal(data, &flat); err != nil {
+		return err
+	}
+	// A flat map that was actually the nested form (e.g. empty "single")
+	// would leave junk keys, but rawMetaVar decoding of the nested objects
+	// yields empty Text values which every consumer treats as absent.
+	delete(flat, "single")
+	delete(flat, "multi")
+	delete(flat, "transformed")
+	*mv = flat
+	return nil
+}
+
 // Engine is the ast-grep engine wrapper.
 type Engine struct {
 	binaryPath string
 	rulesDir   string // external rules dir, empty = use embedded
 }
 
-// New creates an ast-grep engine, searching for the binary and rules in known locations.
+// New creates an ast-grep engine, searching for the binary and rules in known
+// locations. ast-grep's `-r` flag accepts a single file (not a directory), so
+// rules from the embedded set or an external rules dir are flattened into one
+// multi-doc YAML file before invocation. See resolveRulesFile.
 func New(engineDirs ...string) *Engine {
 	e := &Engine{}
 	e.binaryPath = e.findBinary(engineDirs)
@@ -79,7 +112,7 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 		return nil, fmt.Errorf("ast-grep binary not found")
 	}
 
-	rulesDir, tmpCleanup, err := e.resolveRulesDir()
+	rulesFile, tmpCleanup, ruleMetaByID, err := e.resolveRulesFile()
 	if err != nil {
 		return nil, fmt.Errorf("astgrep rules: %w", err)
 	}
@@ -88,15 +121,11 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 	}
 
 	args := []string{"scan", opts.TargetPath, "--json"}
-	if rulesDir != "" {
-		args = append(args, "--rule", rulesDir)
+	if rulesFile != "" {
+		args = append(args, "--rule", rulesFile)
 	}
 
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, e.binaryPath, args...)
-	cmd.Stderr = &stderr
-
-	out, err := cmd.Output()
+	out, stderrMsg, err := engines.RunSubprocess(ctx, e.binaryPath, args...)
 	if err != nil {
 		// Propagate context cancellation before attempting to parse partial output.
 		if ctx.Err() != nil {
@@ -105,9 +134,8 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 		// ast-grep exits non-zero when findings are present (similar to grep).
 		// Only fail if output is empty.
 		if len(out) == 0 {
-			msg := strings.TrimSpace(stderr.String())
-			if msg != "" {
-				return nil, fmt.Errorf("astgrep failed: %w: %s", err, msg)
+			if stderrMsg != "" {
+				return nil, fmt.Errorf("astgrep failed: %w: %s", err, stderrMsg)
 			}
 			return nil, fmt.Errorf("astgrep failed: %w", err)
 		}
@@ -124,61 +152,177 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 
 	result := make([]findings.UnifiedFinding, 0, len(matches))
 	for _, m := range matches {
-		result = append(result, normalize(m))
+		result = append(result, normalize(m, ruleMetaByID))
 	}
 
 	return result, nil
 }
 
-// resolveRulesDir returns the directory of YAML rules to pass to ast-grep.
-// If an external rules dir was found at construction time, it is used directly.
-// Otherwise the embedded rules are extracted to a temp directory.
-// The second return value is a cleanup function (may be nil).
-func (e *Engine) resolveRulesDir() (string, func(), error) {
+// resolveRulesFile returns the path to a single multi-doc YAML file that
+// ast-grep can consume via `-r`. ast-grep's `-r/--rule` accepts one rule file,
+// not a directory; passing a dir surfaces as `Is a directory (os error 21)`.
+//
+// Embedded rules use a `rules: [...]` wrapper format (one file groups many
+// rules); ast-grep instead expects one rule per YAML document. We flatten the
+// wrapper into multi-doc YAML so a single `-r tmpfile` call covers them all.
+//
+// External rule dirs (found via findRulesDir) are assumed to already use the
+// ast-grep-native one-rule-per-file format; we still concatenate them into a
+// multi-doc file so the caller has one clean argument.
+//
+// The second return value is a cleanup function (always non-nil for the embed
+// path; nil-safe at the call site). The third is the ruleID -> metadata map
+// harvested from the flattened docs; ast-grep's JSON output does not echo rule
+// metadata per match, so it must be recorded here at rule-load time.
+func (e *Engine) resolveRulesFile() (string, func(), map[string]ruleMeta, error) {
 	if e.rulesDir != "" {
-		return e.rulesDir, nil, nil
+		return concatExternalRules(e.rulesDir)
 	}
-	return extractEmbeddedRules()
+	return concatEmbeddedRules()
 }
 
-// extractEmbeddedRules writes the embedded YAML files to a temp directory
-// and returns its path along with a cleanup function.
-func extractEmbeddedRules() (string, func(), error) {
-	tmp, err := os.MkdirTemp("", "oqs-astgrep-rules-*")
-	if err != nil {
-		return "", nil, fmt.Errorf("create temp rules dir: %w", err)
-	}
-
-	cleanup := func() { os.RemoveAll(tmp) }
-
+// concatEmbeddedRules parses each embedded `rules:`-array YAML, flattens its
+// rules into individual docs, joins them with `---` separators, and writes the
+// result to a single temp file.
+func concatEmbeddedRules() (string, func(), map[string]ruleMeta, error) {
 	entries, err := fs.ReadDir(embeddedRules, "rules")
 	if err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("read embedded rules: %w", err)
+		return "", nil, nil, fmt.Errorf("read embedded rules: %w", err)
 	}
 
+	var docs [][]byte
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yml") {
 			continue
 		}
 		data, err := embeddedRules.ReadFile("rules/" + entry.Name())
 		if err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("read embedded rule %s: %w", entry.Name(), err)
+			return "", nil, nil, fmt.Errorf("read embedded rule %s: %w", entry.Name(), err)
 		}
-		dst := filepath.Join(tmp, entry.Name())
-		if err := os.WriteFile(dst, data, 0644); err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("write rule %s: %w", entry.Name(), err)
+		flat, err := flattenRulesArray(data)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("flatten %s: %w", entry.Name(), err)
 		}
+		docs = append(docs, flat...)
 	}
-
-	return tmp, cleanup, nil
+	path, cleanup, err := writeRulesTempFile(docs)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return path, cleanup, ruleMetaFromDocs(docs), nil
 }
 
-// normalize converts an ast-grep match into a UnifiedFinding.
-func normalize(m rawMatch) findings.UnifiedFinding {
-	algName := extractAlgorithm(m)
+// concatExternalRules reads every .yml file in dir and joins them as multi-doc
+// YAML. Files using the wrapper `rules:` format are flattened; bare single-rule
+// files are passed through unchanged.
+func concatExternalRules(dir string) (string, func(), map[string]ruleMeta, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("read external rules dir: %w", err)
+	}
+
+	var docs [][]byte
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yml") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("read external rule %s: %w", entry.Name(), err)
+		}
+		flat, err := flattenRulesArray(data)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("flatten %s: %w", entry.Name(), err)
+		}
+		docs = append(docs, flat...)
+	}
+	path, cleanup, err := writeRulesTempFile(docs)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return path, cleanup, ruleMetaFromDocs(docs), nil
+}
+
+// ruleMetaFromDocs harvests `id` + `metadata.{algorithm,primitive}` from each
+// flattened rule doc. Best-effort: a doc that fails to parse (or carries no
+// metadata) is skipped — ast-grep still runs it, and normalize falls back to
+// the builtin table / ruleID inference for its findings.
+func ruleMetaFromDocs(docs [][]byte) map[string]ruleMeta {
+	meta := make(map[string]ruleMeta, len(docs))
+	for _, doc := range docs {
+		var h struct {
+			ID       string `yaml:"id"`
+			Metadata struct {
+				Algorithm string `yaml:"algorithm"`
+				Primitive string `yaml:"primitive"`
+			} `yaml:"metadata"`
+		}
+		if err := yaml.Unmarshal(doc, &h); err != nil || h.ID == "" {
+			continue
+		}
+		if h.Metadata.Algorithm == "" && h.Metadata.Primitive == "" {
+			continue
+		}
+		meta[h.ID] = ruleMeta{Algorithm: h.Metadata.Algorithm, Primitive: h.Metadata.Primitive}
+	}
+	return meta
+}
+
+// flattenRulesArray returns one YAML doc per rule. If the input has a top-level
+// `rules:` array, each entry is marshaled into its own doc; otherwise the input
+// is returned as a single-doc slice (already in ast-grep-native format).
+func flattenRulesArray(data []byte) ([][]byte, error) {
+	var wrapper struct {
+		Rules []yaml.Node `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(data, &wrapper); err != nil {
+		return nil, err
+	}
+	if len(wrapper.Rules) == 0 {
+		// Not a wrapper file — pass through as a single doc.
+		return [][]byte{data}, nil
+	}
+	docs := make([][]byte, 0, len(wrapper.Rules))
+	for i := range wrapper.Rules {
+		buf, err := yaml.Marshal(&wrapper.Rules[i])
+		if err != nil {
+			return nil, fmt.Errorf("marshal rule index %d: %w", i, err)
+		}
+		docs = append(docs, buf)
+	}
+	return docs, nil
+}
+
+// writeRulesTempFile joins docs with `---\n` separators and writes them to a
+// temp file. Caller must invoke the returned cleanup func (deferred).
+func writeRulesTempFile(docs [][]byte) (string, func(), error) {
+	if len(docs) == 0 {
+		return "", nil, fmt.Errorf("no rules found")
+	}
+	tmp, err := os.CreateTemp("", "oqs-astgrep-rules-*.yml")
+	if err != nil {
+		return "", nil, fmt.Errorf("create temp rules file: %w", err)
+	}
+	cleanup := func() { os.Remove(tmp.Name()) }
+
+	multidoc := bytes.Join(docs, []byte("---\n"))
+	if _, err := tmp.Write(multidoc); err != nil {
+		tmp.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("write rules: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close rules: %w", err)
+	}
+	return tmp.Name(), cleanup, nil
+}
+
+// normalize converts an ast-grep match into a UnifiedFinding. meta is the
+// ruleID -> metadata map from resolveRulesFile (nil-safe: the builtin table
+// and ruleID inference cover matches whose rules carry no loaded metadata).
+func normalize(m rawMatch, meta map[string]ruleMeta) findings.UnifiedFinding {
+	algName, keySize, mode := extractAlgorithmDetails(m, meta)
 
 	uf := findings.UnifiedFinding{
 		Location: findings.Location{
@@ -195,49 +339,21 @@ func normalize(m rawMatch) findings.UnifiedFinding {
 	if algName != "" {
 		uf.Algorithm = &findings.Algorithm{
 			Name:      algName,
-			Primitive: primitiveFromRuleID(m.RuleID),
+			Primitive: extractPrimitive(m.RuleID, meta),
+			KeySize:   keySize,
+			Mode:      mode,
+			Curve:     extractCurve(m),
 		}
 	}
 
 	return uf
 }
 
-// extractAlgorithm derives a canonical algorithm name from the match.
-// Priority: ALGO metavariable > message substring > ruleId suffix.
-func extractAlgorithm(m rawMatch) string {
-	// 1. Prefer the ALGO metavariable captured by the rule.
-	if mv, ok := m.MetaVars["ALGO"]; ok && mv.Text != "" {
-		return strings.Trim(mv.Text, `"'`)
-	}
-
-	// 2. Try to pull a quoted string literal from the message.
-	if name := extractQuoted(m.Message); name != "" {
-		return name
-	}
-
-	// 3. Fall back to last segment of the ruleId (e.g. "crypto-java-cipher" -> "cipher").
-	parts := strings.Split(m.RuleID, "-")
-	if len(parts) > 0 {
-		return strings.ToUpper(parts[len(parts)-1])
-	}
-
-	return m.RuleID
-}
-
-// extractQuoted returns the first colon-separated suffix after a colon in msg,
-// used to pull "AES-256" from messages like "Java Cipher.getInstance: AES-256".
-func extractQuoted(msg string) string {
-	idx := strings.LastIndex(msg, ": ")
-	if idx < 0 {
-		return ""
-	}
-	candidate := strings.TrimSpace(msg[idx+2:])
-	// Strip surrounding quotes from literal captures like `"AES/CBC/PKCS5Padding"`.
-	candidate = strings.Trim(candidate, `"'`)
-	if candidate == "" || strings.ContainsAny(candidate, " \t\n") {
-		return ""
-	}
-	return candidate
+// extractAlgorithm derives a canonical algorithm name from the match. Thin
+// wrapper over extractAlgorithmDetails (see algomap.go for the priority order).
+func extractAlgorithm(m rawMatch, meta map[string]ruleMeta) string {
+	name, _, _ := extractAlgorithmDetails(m, meta)
+	return name
 }
 
 // confidenceFromSeverity maps ast-grep severity to our Confidence enum.
@@ -260,10 +376,12 @@ func primitiveFromRuleID(ruleID string) string {
 		return "asymmetric"
 	case strings.Contains(id, "aes") || strings.Contains(id, "cipher") || strings.Contains(id, "encrypt") || strings.Contains(id, "decrypt") || strings.Contains(id, "secret-key"):
 		return "symmetric"
-	case strings.Contains(id, "sha") || strings.Contains(id, "md5") || strings.Contains(id, "digest") || strings.Contains(id, "hash"):
-		return "hash"
+	// Check hmac/mac BEFORE hash: HMAC-SHA* rule IDs contain both "hmac" and "sha",
+	// and the hash branch would otherwise swallow them.
 	case strings.Contains(id, "hmac") || strings.Contains(id, "mac"):
 		return "mac"
+	case strings.Contains(id, "sha") || strings.Contains(id, "md5") || strings.Contains(id, "digest") || strings.Contains(id, "hash"):
+		return "hash"
 	case strings.Contains(id, "tls") || strings.Contains(id, "-ssl-") || strings.HasSuffix(id, "-ssl"):
 		return "protocol"
 	case strings.Contains(id, "kdf"):
@@ -274,25 +392,30 @@ func primitiveFromRuleID(ruleID string) string {
 
 // findBinary locates ast-grep, checking engineDirs then PATH.
 // ast-grep ships as both "ast-grep" and the shorter "sg".
+//
+// "sg" is ALSO the Unix "substitute group ID" command (shadow-utils),
+// present on virtually every Linux box including bare CI runners that
+// never installed ast-grep. Blindly trusting exec.LookPath("sg") makes
+// Available() a false positive there, and Scan() then runs the wrong
+// binary — observed in CI as "sg: group 'scan' does not exist", because
+// astgrep's first CLI arg ("scan") gets read as a Unix group name. The
+// unambiguous "ast-grep" name is trusted outright; a resolved "sg" is
+// verified via version probe before being trusted.
 func (e *Engine) findBinary(extraDirs []string) string {
-	candidates := []string{"ast-grep", "sg"}
-
-	for _, dir := range extraDirs {
-		for _, name := range candidates {
-			p := filepath.Join(dir, name)
-			if isExecutable(p) {
-				return p
-			}
-		}
+	if p := engines.FindBinary(extraDirs, "ast-grep"); p != "" {
+		return p
 	}
-
-	for _, name := range candidates {
-		if p, err := exec.LookPath(name); err == nil {
-			return p
-		}
+	if p := engines.FindBinary(extraDirs, "sg"); p != "" && looksLikeAstGrep(p) {
+		return p
 	}
-
 	return ""
+}
+
+// looksLikeAstGrep reports whether the binary at path identifies itself as
+// ast-grep in its version banner. Guards the ambiguous "sg" name against
+// the unrelated Unix sg(1) command (see findBinary).
+func looksLikeAstGrep(path string) bool {
+	return strings.Contains(strings.ToLower(engines.ProbeVersion(path)), "ast-grep")
 }
 
 // findRulesDir returns the path to an external astgrep-rules directory if present.
@@ -307,9 +430,5 @@ func findRulesDir(extraDirs []string) string {
 }
 
 func isExecutable(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return !info.IsDir() && info.Mode()&0111 != 0
+	return engines.IsExecutable(path)
 }

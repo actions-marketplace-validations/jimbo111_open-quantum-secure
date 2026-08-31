@@ -122,6 +122,53 @@ func TestMergeAlgorithm_NilSafe(t *testing.T) {
 	mergeAlgorithm(winner2, other2) // should be a no-op
 }
 
+// TestMergeAlgorithm_ConflictingKeySize_SmallerWins exercises the regression
+// case where two engines reported different positive keysizes at the same
+// file:line:Name. Previously the winner was first-seen (arbitrary, could
+// silently downgrade AES-128 to AES-256). Now the smaller positive value
+// wins so the resulting finding stays at the more-vulnerable tier.
+func TestMergeAlgorithm_ConflictingKeySize_SmallerWins(t *testing.T) {
+	t.Run("winner larger, other smaller", func(t *testing.T) {
+		winner := &findings.UnifiedFinding{
+			Algorithm: &findings.Algorithm{Name: "AES", KeySize: 256},
+		}
+		other := &findings.UnifiedFinding{
+			Algorithm: &findings.Algorithm{Name: "AES", KeySize: 128},
+		}
+		mergeAlgorithm(winner, other)
+		if winner.Algorithm.KeySize != 128 {
+			t.Errorf("KeySize = %d, want 128 (smaller-positive-wins)", winner.Algorithm.KeySize)
+		}
+	})
+
+	t.Run("winner smaller, other larger", func(t *testing.T) {
+		winner := &findings.UnifiedFinding{
+			Algorithm: &findings.Algorithm{Name: "AES", KeySize: 128},
+		}
+		other := &findings.UnifiedFinding{
+			Algorithm: &findings.Algorithm{Name: "AES", KeySize: 256},
+		}
+		mergeAlgorithm(winner, other)
+		if winner.Algorithm.KeySize != 128 {
+			t.Errorf("KeySize = %d, want 128 (winner already at worst-case)", winner.Algorithm.KeySize)
+		}
+	})
+
+	t.Run("winner zero, other populated still fills in", func(t *testing.T) {
+		winner := &findings.UnifiedFinding{
+			Algorithm: &findings.Algorithm{Name: "RSA"},
+		}
+		other := &findings.UnifiedFinding{
+			Algorithm: &findings.Algorithm{Name: "RSA", KeySize: 2048},
+		}
+		mergeAlgorithm(winner, other)
+		if winner.Algorithm.KeySize != 2048 {
+			t.Errorf("KeySize = %d, want 2048 (asymmetric info — populated value fills the gap)",
+				winner.Algorithm.KeySize)
+		}
+	})
+}
+
 func TestClassifyFindings(t *testing.T) {
 	ff := []findings.UnifiedFinding{
 		{Algorithm: &findings.Algorithm{Name: "RSA-2048", Primitive: "signature"}},
@@ -1022,12 +1069,14 @@ func TestClassifyFindingsPopulatesTargets(t *testing.T) {
 		wantStandard    string
 	}{
 		{
-			name: "RSA-2048 signature → ML-DSA-44 FIPS 204",
+			// ML-DSA-65 is the floor (review SCANNER_REVIEW_2026-07-05.md
+			// finding A1 — this used to be ML-DSA-44).
+			name: "RSA-2048 signature → ML-DSA-65 FIPS 204",
 			finding: findings.UnifiedFinding{
 				Algorithm: &findings.Algorithm{Name: "RSA-2048", Primitive: "signature", KeySize: 2048},
 			},
 			wantRisk:     findings.QRVulnerable,
-			wantTarget:   "ML-DSA-44",
+			wantTarget:   "ML-DSA-65",
 			wantStandard: "FIPS 204",
 		},
 		{
@@ -1251,8 +1300,8 @@ func TestClassifyThenAttachSnippets(t *testing.T) {
 	if f.QuantumRisk != findings.QRVulnerable {
 		t.Errorf("stage 1: QuantumRisk = %q, want %q", f.QuantumRisk, findings.QRVulnerable)
 	}
-	if f.TargetAlgorithm != "ML-DSA-44" {
-		t.Errorf("stage 1: TargetAlgorithm = %q, want ML-DSA-44", f.TargetAlgorithm)
+	if f.TargetAlgorithm != "ML-DSA-65" {
+		t.Errorf("stage 1: TargetAlgorithm = %q, want ML-DSA-65", f.TargetAlgorithm)
 	}
 
 	// Stage 2: snippet generation must consume the TargetAlgorithm set above.

@@ -1,14 +1,10 @@
 package cbomkit
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/engines"
 	"github.com/jimbo111/open-quantum-secure/pkg/findings"
@@ -70,29 +66,29 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 
 	args := []string{"scan", "--dir", opts.TargetPath, "--format", "json", "--output", tmpPath}
 
-	var stderrBuf bytes.Buffer
-	cmd := exec.CommandContext(ctx, e.binaryPath, args...)
-	cmd.Stderr = &stderrBuf
+	// cbomkit-theia exits non-zero in practice when some internal scanners
+	// partially fail while others produce valid output. Read the output file
+	// regardless of exit code and let presence-of-data drive the decision —
+	// mirrors cdxgen's pattern.
+	stderrMsg, runErr := engines.RunSubprocessNoStdout(ctx, e.binaryPath, args...)
 
-	if err := cmd.Run(); err != nil {
-		// Propagate context cancellation instead of raw exec error.
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("cbomkit-theia: %w", ctx.Err())
-		}
-		msg := strings.TrimSpace(stderrBuf.String())
-		if msg != "" {
-			return nil, fmt.Errorf("cbomkit-theia exited: %w: %s", err, msg)
-		}
-		return nil, fmt.Errorf("cbomkit-theia exited: %w", err)
+	// Propagate context cancellation before reading stale/empty output.
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("cbomkit-theia: %w", ctx.Err())
 	}
 
 	data, err := os.ReadFile(tmpPath)
-	if err != nil {
-		return nil, fmt.Errorf("cbomkit-theia read output: %w", err)
-	}
-
-	if len(data) == 0 {
-		return nil, nil
+	if err != nil || len(data) == 0 {
+		if runErr != nil {
+			if stderrMsg != "" {
+				return nil, fmt.Errorf("cbomkit-theia exited with no output: %w: %s", runErr, stderrMsg)
+			}
+			return nil, fmt.Errorf("cbomkit-theia exited with no output: %w", runErr)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("cbomkit-theia read output: %w", err)
+		}
+		return nil, fmt.Errorf("cbomkit-theia produced no output (check installation)")
 	}
 
 	var raw rawOutput
@@ -109,6 +105,11 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 }
 
 // normalize converts a cbomkit-theia raw asset into a UnifiedFinding.
+//
+// When the raw asset has no File (certificate detected in-memory, keystore
+// entry with no file association) we synthesise a pseudo-path of the form
+// "cbom://<asset-type>" so that different asset types don't all collapse to
+// the same DedupeKey ("|0|alg|RSA" for every empty-File RSA asset).
 func normalize(asset rawAsset) findings.UnifiedFinding {
 	var alg *findings.Algorithm
 	if asset.Algorithm != "" {
@@ -120,9 +121,14 @@ func normalize(asset rawAsset) findings.UnifiedFinding {
 		}
 	}
 
+	file := asset.File
+	if file == "" && asset.Type != "" {
+		file = "cbom://" + asset.Type
+	}
+
 	return findings.UnifiedFinding{
 		Location: findings.Location{
-			File: asset.File,
+			File: file,
 			Line: asset.Line,
 		},
 		Algorithm:     alg,
@@ -147,26 +153,9 @@ func primitiveFromAssetType(assetType string) string {
 
 // findBinary locates the cbomkit-theia binary.
 func (e *Engine) findBinary(extraDirs []string) string {
-	// 1. Check extra dirs (e.g. ./engines/cbomkit-theia)
-	for _, dir := range extraDirs {
-		p := filepath.Join(dir, "cbomkit-theia")
-		if isExecutable(p) {
-			return p
-		}
-	}
-
-	// 2. Check PATH
-	if p, err := exec.LookPath("cbomkit-theia"); err == nil {
-		return p
-	}
-
-	return ""
+	return engines.FindBinary(extraDirs, "cbomkit-theia")
 }
 
 func isExecutable(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return !info.IsDir() && info.Mode()&0111 != 0
+	return engines.IsExecutable(path)
 }

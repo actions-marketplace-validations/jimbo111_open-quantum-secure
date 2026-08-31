@@ -3,11 +3,17 @@ package engines
 import (
 	"context"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/findings"
 )
+
+// ansiEscapeRE matches ANSI CSI sequences (color/style codes). Tools like
+// cdxgen wrap their --version banner in `\x1b[1m...\x1b[0m`; without
+// stripping, those bytes leak into engine listings.
+var ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 
 // Tier represents the analysis depth of an engine.
 type Tier int
@@ -81,6 +87,59 @@ type ScanOptions struct {
 	TLSDenyPrivate bool     // reject RFC 1918 / loopback / link-local target IPs
 	TLSTimeout     int      // per-target dial+handshake timeout in seconds (0 = default 10s)
 	TLSCACert      string   // path to custom CA cert PEM for manual verification
+	TLSDetectECH   bool     // opt-in: emit a DNS HTTPS RR query per host to detect ECH (leaks hostname to resolver)
+
+	// Network kill-switch: disables all outbound calls across all network engines.
+	// Equivalent to running in an air-gapped environment.
+	NoNetwork bool // when true, all Tier5Network engines return nil findings immediately
+
+	// CT log lookup options (Sprint 3).
+	CTLookupTargets []string // hostnames to query CT logs for cert algorithm discovery
+	CTLookupFromECH bool     // auto-query CT logs for hostnames found via ECH partial-inventory findings
+
+	// SSH probe options (Sprint 4).
+	SSHTargets     []string // host:port targets to probe SSH KEX advertisement (empty = skip ssh-probe)
+	SSHTimeout     int      // per-target dial+KEXINIT timeout in seconds (0 = default 10s)
+	SSHDenyPrivate bool     // reject RFC 1918 / loopback / link-local target IPs (--ssh-strict)
+
+	// Deep-probe options (Sprint 7).
+	// When DeepProbe is true, the tls-probe engine opens a second raw TCP
+	// connection per target and probes DefaultProbeGroups individually using
+	// hand-crafted ClientHellos. This reveals PQC group support that Go's
+	// stdlib crypto/tls does not expose via CurveID (e.g. pure ML-KEM groups).
+	DeepProbe bool // enable raw ClientHello deep-probe for PQC group detection
+
+	// Group + sig-alg enumeration options (Sprint 8).
+	// These flags are additive — any combination can be enabled.
+	// --deep-probe (Sprint 7) is the fast 6-group path; the Sprint 8 flags add
+	// richer enumeration over a larger group/sigalg universe.
+	EnumerateGroups        bool // probe all 13 groups in fullEnumGroups individually (--enumerate-groups)
+	EnumerateSigAlgs       bool // probe each sig alg in fullSigAlgList individually (--enumerate-sigalgs)
+	DetectServerPreference bool // send all accepted groups at once; record server's chosen group (--detect-server-preference)
+
+	// MaxProbesPerTarget caps the total number of TCP probe connections opened
+	// per target across all passes (initial probe + deep-probe + enumeration).
+	// 0 = unlimited. Default 30 guards against runaway probe counts when all
+	// Sprint 8 flags are enabled simultaneously (worst case ~39 connections).
+	MaxProbesPerTarget int
+
+	// SkipTLS12Fallback disables the TLS 1.2 fallback probe (Sprint 9, Feature 3).
+	// When false (the default), after a primary TLS 1.3 probe that detects PQC
+	// key exchange, the engine runs a secondary TLS 1.2 handshake to detect
+	// downgrade vulnerabilities. Set to true to suppress this extra connection.
+	SkipTLS12Fallback bool
+
+	// Verbose enables detailed progress logging to stderr. When false (the
+	// default), enum pass progress is suppressed to avoid leaking inventory
+	// counts (accepted groups, preferred codepoints) into CI logs.
+	Verbose bool
+
+	// Zeek log ingestion options (Sprint 5).
+	ZeekSSLPath  string // path to ssl.log (TSV, JSON, or .gz); empty = skip zeek-log engine
+	ZeekX509Path string // path to x509.log (TSV, JSON, or .gz); empty = skip when no ssl path either
+
+	// Suricata log ingestion options (Sprint 6).
+	SuricataEvePath string // path to eve.json (plain or .gz); empty = skip suricata-log engine
 }
 
 // Engine is the interface every scanner engine must implement.
@@ -106,20 +165,46 @@ type Engine interface {
 	Scan(ctx context.Context, opts ScanOptions) ([]findings.UnifiedFinding, error)
 }
 
-// ProbeVersion runs `<binaryPath> --version` with a 5-second timeout and
-// returns the trimmed first line of output. Returns "unknown" on any failure.
-// This is a convenience helper for subprocess-based engines implementing Version().
+// ProbeVersion runs `<binaryPath> --version` with a 15-second timeout, strips
+// ANSI escape sequences, and returns the trimmed first line of stdout. Returns
+// "unknown" on any failure or empty output. The 15s budget covers cold-start
+// tools (semgrep loads its Python rule cache on first invocation, regularly
+// >5s after install). Stderr is dropped; see ProbeVersionCombined.
 func ProbeVersion(binaryPath string) string {
+	return probeVersionOutput(context.Background(), binaryPath, false)
+}
+
+// ProbeVersionCombined is ProbeVersion with two differences used by engine
+// listings (`engines list` / `doctor`): the timeout derives from parent (a
+// shorter parent deadline wins), and stderr counts toward the version banner
+// (some tools print their version there).
+func ProbeVersionCombined(parent context.Context, binaryPath string) string {
+	return probeVersionOutput(parent, binaryPath, true)
+}
+
+func probeVersionOutput(parent context.Context, binaryPath string, combined bool) string {
 	if binaryPath == "" {
 		return "unknown"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, binaryPath, "--version").Output()
+	cmd := exec.CommandContext(ctx, binaryPath, "--version")
+	var out []byte
+	var err error
+	if combined {
+		out, err = cmd.CombinedOutput()
+	} else {
+		out, err = cmd.Output()
+	}
 	if err != nil {
 		return "unknown"
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-	return strings.TrimSpace(line)
+	clean := ansiEscapeRE.ReplaceAllString(string(out), "")
+	line, _, _ := strings.Cut(strings.TrimSpace(clean), "\n")
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "unknown"
+	}
+	return line
 }

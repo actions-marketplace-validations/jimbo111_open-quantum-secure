@@ -1,13 +1,9 @@
 package cryptoscan
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/engines"
@@ -64,17 +60,12 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 
 	args := []string{"scan", opts.TargetPath, "--format", "json"}
 
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, e.binaryPath, args...)
-	cmd.Stderr = &stderr
-
-	out, err := cmd.Output()
+	out, stderrMsg, err := engines.RunSubprocess(ctx, e.binaryPath, args...)
 	if err != nil {
 		// cryptoscan may exit non-zero with --fail-on; still try to parse output
 		if len(out) == 0 {
-			msg := strings.TrimSpace(stderr.String())
-			if msg != "" {
-				return nil, fmt.Errorf("cryptoscan failed: %w: %s", err, msg)
+			if stderrMsg != "" {
+				return nil, fmt.Errorf("cryptoscan failed: %w: %s", err, stderrMsg)
 			}
 			return nil, fmt.Errorf("cryptoscan failed: %w", err)
 		}
@@ -146,8 +137,10 @@ func mapConfidence(cs string) findings.Confidence {
 }
 
 // mapPrimitive normalizes cryptoscan primitive names to our convention.
+// The comparison is case-insensitive so upstream engines emitting "PKE" or
+// "AEAD" still get mapped correctly.
 func mapPrimitive(p string) string {
-	switch p {
+	switch strings.ToLower(p) {
 	case "pke":
 		return "asymmetric"
 	case "kem":
@@ -161,27 +154,16 @@ func mapPrimitive(p string) string {
 	case "key-exchange":
 		return "key-exchange"
 	default:
-		return p // hash, signature, kdf, mac pass through
+		// hash, signature, kdf, mac — normalise casing so downstream
+		// consumers (policy, compliance) don't see a mix of "HASH" / "hash".
+		return strings.ToLower(p)
 	}
 }
 
 func (e *Engine) findBinary(extraDirs []string) string {
-	for _, dir := range extraDirs {
-		p := filepath.Join(dir, "cryptoscan")
-		if isExecutable(p) {
-			return p
-		}
-	}
-	if p, err := exec.LookPath("cryptoscan"); err == nil {
-		return p
-	}
-	return ""
+	return engines.FindBinary(extraDirs, "cryptoscan")
 }
 
 func isExecutable(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return !info.IsDir() && info.Mode()&0111 != 0
+	return engines.IsExecutable(path)
 }

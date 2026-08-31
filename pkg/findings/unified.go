@@ -49,6 +49,10 @@ type Algorithm struct {
 // Dependency describes a detected cryptographic library import.
 type Dependency struct {
 	Library string `json:"library"`
+	// Version is the declared or resolved version of the dependency, when
+	// known. Participates in DedupeKey so two findings for the same library
+	// at different versions don't collapse into one.
+	Version string `json:"version,omitempty"`
 }
 
 // QuantumRisk represents the quantum computing threat level.
@@ -110,6 +114,52 @@ type UnifiedFinding struct {
 	NegotiatedGroupName string `json:"negotiatedGroupName,omitempty"` // human-readable name, e.g. "X25519MLKEM768"
 	PQCPresent          bool   `json:"pqcPresent,omitempty"`          // true when an ML-KEM-based group was negotiated
 	PQCMaturity         string `json:"pqcMaturity,omitempty"`         // "final", "draft", or "" (classical/unknown)
+
+	// Partial-inventory annotation fields (populated by tls-probe ECH detection, Sprint 2).
+	// When PartialInventory is true the finding is incomplete because some crypto
+	// signals are hidden by ECH. Downstream steps (e.g., CT log lookup in Sprint 3)
+	// should treat these findings as requiring further enrichment.
+	PartialInventory       bool   `json:"partialInventory,omitempty"`       // true when inventory is known to be incomplete
+	PartialInventoryReason string `json:"partialInventoryReason,omitempty"` // "ECH_ENABLED" or ""
+
+	// Handshake volume fields (populated by tls-probe size-based detection, Sprint 2).
+	// HandshakeVolumeClass is the classifier output: "classical", "hybrid-kem",
+	// "full-pqc", or "unknown". HandshakeBytes is the sum of BytesIn+BytesOut for
+	// the TLS handshake exchange.
+	HandshakeVolumeClass string `json:"handshakeVolumeClass,omitempty"` // "classical", "hybrid-kem", "full-pqc", "unknown"
+	HandshakeBytes       int64  `json:"handshakeBytes,omitempty"`       // total handshake bytes (in+out)
+
+	// Deep-probe fields (populated by tls-probe --deep-probe raw ClientHello pass, Sprint 7).
+	// DeepProbeSupportedGroups lists the IANA TLS SupportedGroup codepoints that the
+	// server accepted (responded with ServerHello, not HRR or Alert) during the
+	// raw probe. Only set on the kex finding for a target when --deep-probe is enabled.
+	DeepProbeSupportedGroups []uint16 `json:"deepProbeSupportedGroups,omitempty"`
+	// DeepProbeHRRGroups lists the IANA TLS SupportedGroup codepoints that the server
+	// named via HelloRetryRequest (supported-but-not-preferred). Positive PQC evidence
+	// distinct from full ServerHello acceptance. Populated by --deep-probe.
+	DeepProbeHRRGroups []uint16 `json:"deepProbeHRRGroups,omitempty"`
+
+	// Group + sig-alg enumeration fields (Sprint 8, --enumerate-groups / --enumerate-sigalgs).
+	// Populated only on the kex finding for a target; empty when enumeration is disabled.
+
+	// SupportedGroups lists IANA TLS SupportedGroup codepoints accepted by the server
+	// (ServerHello) or signalled via HRR during full group enumeration.
+	SupportedGroups []uint16 `json:"supportedGroups,omitempty"`
+	// SupportedSigAlgs lists TLS SignatureScheme codepoints provisionally accepted by the
+	// server (ServerHello received without an immediate post-SH alert) during sig-alg
+	// enumeration. "Provisional" because TLS 1.3 encrypts CertificateVerify.
+	SupportedSigAlgs []uint16 `json:"supportedSigAlgs,omitempty"`
+	// ServerPreferredGroup is the IANA TLS SupportedGroup codepoint the server chose
+	// in the forward-order probe during --detect-server-preference. 0 when not probed or on error.
+	ServerPreferredGroup uint16 `json:"serverPreferredGroup,omitempty"`
+	// ServerPreferenceMode classifies the server's group preference behaviour:
+	// "server-fixed" (same group regardless of client ordering),
+	// "client-order" (server mirrors client's offered ordering), or
+	// "indeterminate" (probe inconclusive or not run).
+	ServerPreferenceMode string `json:"serverPreferenceMode,omitempty"`
+	// EnumerationMode records which Sprint 8 enumeration passes ran: "groups",
+	// "sigalgs", "preference", or a combination joined by "+". Empty when none ran.
+	EnumerationMode string `json:"enumerationMode,omitempty"`
 }
 
 // MigrationSnippet holds a language-specific PQC migration code example.
@@ -146,6 +196,18 @@ func (f *UnifiedFinding) Clone() UnifiedFinding {
 	if f.DataFlowPath != nil {
 		c.DataFlowPath = append([]FlowStep(nil), f.DataFlowPath...)
 	}
+	if f.DeepProbeSupportedGroups != nil {
+		c.DeepProbeSupportedGroups = append([]uint16(nil), f.DeepProbeSupportedGroups...)
+	}
+	if f.DeepProbeHRRGroups != nil {
+		c.DeepProbeHRRGroups = append([]uint16(nil), f.DeepProbeHRRGroups...)
+	}
+	if f.SupportedGroups != nil {
+		c.SupportedGroups = append([]uint16(nil), f.SupportedGroups...)
+	}
+	if f.SupportedSigAlgs != nil {
+		c.SupportedSigAlgs = append([]uint16(nil), f.SupportedSigAlgs...)
+	}
 	return c
 }
 
@@ -159,12 +221,26 @@ func (f *UnifiedFinding) DedupeKey() string {
 		fileKey = f.Location.File + "!" + f.Location.InnerPath
 	}
 
-	// For algorithms: file + line + algorithm name (ignore column — engines differ)
+	// For algorithms: file + line + algorithm name (ignore column — engines differ).
+	//
+	// KeySize/Mode/Curve are intentionally NOT in the key. Two engines that
+	// agree on Name="AES" at the same file:line are pointing at the same
+	// source-level algorithm even if one parsed `KeySize=0` and the other
+	// `KeySize=128`. Excluding KeySize preserves cross-engine corroboration
+	// for asymmetric-information cases. When engines disagree on a populated
+	// keysize (rare but possible — e.g. one engine misparses), the merge
+	// step in pkg/orchestrator picks the SMALLER positive keysize so the
+	// resulting classification stays conservative (worst-case security).
 	if f.Algorithm != nil && f.Algorithm.Name != "" {
 		return fileKey + "|" + itoa(f.Location.Line) + "|alg|" + f.Algorithm.Name
 	}
-	// For dependencies: file + library name (line varies between engines)
+	// For dependencies: file + library name + version (line varies between
+	// engines). Including Version prevents the same library at two different
+	// versions from collapsing into one finding.
 	if f.Dependency != nil && f.Dependency.Library != "" {
+		if f.Dependency.Version != "" {
+			return fileKey + "|dep|" + f.Dependency.Library + "@" + f.Dependency.Version
+		}
 		return fileKey + "|dep|" + f.Dependency.Library
 	}
 	// Fallback: file + line + raw identifier + source engine to avoid collisions

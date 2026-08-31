@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -23,10 +25,16 @@ type Config struct {
 // TLSConfig controls TLS probe engine behavior. For security, TLS targets are
 // blocked from project config (.oqs-scanner.yaml) and only loaded from global
 // config (~/.oqs/config.yaml) or CLI flags.
+//
+// Strict is a TRISTATE (*bool): nil means "not set in config" (caller falls
+// back to its hardcoded default), &true / &false are explicit user choices.
+// A plain bool would conflate "config didn't mention strict" with "config
+// said strict: false" — the latter must be able to disable a CLI default
+// of true, the former must NOT.
 type TLSConfig struct {
 	Targets  []string `yaml:"targets,omitempty"`
 	Insecure bool     `yaml:"insecure,omitempty"`
-	Strict   bool     `yaml:"strict,omitempty"`
+	Strict   *bool    `yaml:"strict,omitempty"`
 	Timeout  int      `yaml:"timeout,omitempty"`
 	CACert   string   `yaml:"caCert,omitempty"`
 }
@@ -102,13 +110,29 @@ func loadProjectConfig(targetPath string) (Config, error) {
 		}
 
 		var cfg Config
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			return Config{}, err
+		if err := unmarshalStrict(data, &cfg); err != nil {
+			return Config{}, fmt.Errorf("parse %s: %w", p, err)
 		}
 		return cfg, nil
 	}
 
 	return Config{}, nil
+}
+
+// unmarshalStrict decodes YAML into out and rejects unknown keys. Typos like
+// `fail_on` (vs canonical `failOn`) surface as an immediate error instead of
+// being silently dropped, which would leave a fail-on rule disabled without
+// the user noticing.
+func unmarshalStrict(data []byte, out interface{}) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil {
+		if err == io.EOF {
+			return nil // empty document is valid
+		}
+		return err
+	}
+	return nil
 }
 
 // Load searches for a project config file, loads the global config, and merges
@@ -128,7 +152,7 @@ func Load(targetPath string) (Config, error) {
 	// TLS config from project config is blocked for security (prevents SSRF
 	// via malicious .oqs-scanner.yaml in PRs). Only global config and CLI flags
 	// can set TLS targets.
-	projectHadTLS := len(project.TLS.Targets) > 0 || project.TLS.Insecure || project.TLS.Strict || project.TLS.Timeout != 0 || project.TLS.CACert != ""
+	projectHadTLS := len(project.TLS.Targets) > 0 || project.TLS.Insecure || project.TLS.Strict != nil || project.TLS.Timeout != 0 || project.TLS.CACert != ""
 	if projectHadTLS {
 		project.TLS = TLSConfig{} // zero out before merge
 	}

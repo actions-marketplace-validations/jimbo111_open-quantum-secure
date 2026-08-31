@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/jimbo111/open-quantum-secure/pkg/config"
+	"github.com/jimbo111/open-quantum-secure/pkg/engines"
 )
 
 // EngineInfo describes a known engine and how to install it.
@@ -117,11 +117,66 @@ var registry = []EngineInfo{
 		InstallHint: "Built-in (no installation required)",
 	},
 	{
+		Name:        "keyfile",
+		Description: "Key/certificate file inventory (PEM, DER, CSR, SSH keys, authorized_keys, known_hosts)",
+		Tier:        1,
+		Languages:   []string{"(artifacts)"},
+		BinaryName:  "", // embedded — no external binary needed
+		BuildTool:   "embedded",
+		InstallHint: "Built-in (no installation required)",
+	},
+	{
 		Name:        "config-scanner",
 		Description: "Config file scanning for cryptographic parameters (YAML, JSON, .properties, .env, TOML, XML, INI, HCL)",
 		Tier:        1,
 		Languages:   []string{"yaml", "json", "properties", "env", "toml", "xml", "ini", "hcl"},
 		BinaryName:  "", // embedded — no external binary needed
+		BuildTool:   "embedded",
+		InstallHint: "Built-in (no installation required)",
+	},
+	// Tier 5 network engines — embedded Go probes, always available.
+	{
+		Name:        "tls-probe",
+		Description: "TLS endpoint probe — detects quantum-vulnerable key exchange and PQC-negotiated groups",
+		Tier:        5,
+		Languages:   nil, // protocol engine — no source languages
+		BinaryName:  "",  // embedded
+		BuildTool:   "embedded",
+		InstallHint: "Built-in (no installation required)",
+	},
+	{
+		Name:        "ct-lookup",
+		Description: "Certificate Transparency log lookup — discovers certificate signature algorithms via crt.sh",
+		Tier:        5,
+		Languages:   nil,
+		BinaryName:  "",
+		BuildTool:   "embedded",
+		InstallHint: "Built-in (no installation required)",
+	},
+	{
+		Name:        "ssh-probe",
+		Description: "SSH KEX advertisement probe — detects host-key and KEX algorithm support",
+		Tier:        5,
+		Languages:   nil,
+		BinaryName:  "",
+		BuildTool:   "embedded",
+		InstallHint: "Built-in (no installation required)",
+	},
+	{
+		Name:        "zeek-log",
+		Description: "Zeek ssl.log / x509.log passive ingestion (TSV or JSON, optional .gz)",
+		Tier:        5,
+		Languages:   nil,
+		BinaryName:  "",
+		BuildTool:   "embedded",
+		InstallHint: "Built-in (no installation required)",
+	},
+	{
+		Name:        "suricata-log",
+		Description: "Suricata eve.json passive ingestion (NDJSON, optional .gz)",
+		Tier:        5,
+		Languages:   nil,
+		BinaryName:  "",
 		BuildTool:   "embedded",
 		InstallHint: "Built-in (no installation required)",
 	},
@@ -268,29 +323,9 @@ func isExecutable(path string) bool {
 	return info.Mode()&0o111 != 0
 }
 
-// probeVersion runs `<binary> --version` with a 5-second timeout derived from
-// context.Background() and returns the trimmed first line of output.
-// Returns "unknown" on any failure.
-func probeVersion(binaryPath string) string {
-	return probeVersionCtx(context.Background(), binaryPath)
-}
-
-// probeVersionCtx runs `<binary> --version` with a 5-second timeout derived
-// from the parent context. If the parent context has a shorter deadline, that
-// shorter deadline is used instead. Returns "unknown" on any failure.
+// probeVersionCtx delegates to the single probe implementation in
+// pkg/engines. Listings use the CombinedOutput variant: tools that print
+// their version to stderr still show a banner under `engines list`.
 func probeVersionCtx(parent context.Context, binaryPath string) string {
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-	defer cancel()
-
-	out, err := exec.CommandContext(ctx, binaryPath, "--version").CombinedOutput()
-	if err != nil {
-		return "unknown"
-	}
-
-	line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return "unknown"
-	}
-	return line
+	return engines.ProbeVersionCombined(parent, binaryPath)
 }

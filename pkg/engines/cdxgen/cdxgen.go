@@ -1,12 +1,10 @@
 package cdxgen
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -73,16 +71,16 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 	tmp.Close()
 	defer os.Remove(tmpPath)
 
-	args := []string{"-o", tmpPath, "--spec-version", "1.5", opts.TargetPath}
-
-	var stderrBuf bytes.Buffer
-	cmd := exec.CommandContext(ctx, e.binaryPath, args...)
-	cmd.Stderr = &stderrBuf
+	// See projecttypes.go for why an explicit -t allow-list is mandatory here
+	// (never bare — that means cdxgen auto-detects every ecosystem, including
+	// the chrome-extension host-browser-profile probe).
+	types := detectCdxgenTypes(opts.TargetPath)
+	args := buildCdxgenArgs(tmpPath, types, opts.TargetPath)
 
 	// cdxgen frequently exits non-zero even when it produces valid output
 	// (e.g., mixed-language projects, partial ecosystem support). Check the
 	// output file regardless of exit code.
-	runErr := cmd.Run()
+	stderrMsg, runErr := engines.RunSubprocessNoStdout(ctx, e.binaryPath, args...)
 
 	// Propagate context cancellation before reading stale/empty output.
 	if ctx.Err() != nil {
@@ -92,16 +90,19 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 	data, err := os.ReadFile(tmpPath)
 	if err != nil || len(data) == 0 {
 		if runErr != nil {
-			msg := strings.TrimSpace(stderrBuf.String())
-			if msg != "" {
-				return nil, fmt.Errorf("cdxgen exited with no output: %w: %s", runErr, msg)
+			if stderrMsg != "" {
+				return nil, fmt.Errorf("cdxgen exited with no output: %w: %s", runErr, stderrMsg)
 			}
 			return nil, fmt.Errorf("cdxgen exited with no output: %w", runErr)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("cdxgen read output: %w", err)
 		}
-		return nil, nil // empty output, no error = no findings
+		// Previously: empty output, no error → silently returned (nil, nil).
+		// That masked broken installs where cdxgen exits 0 without writing
+		// anything. Now surface it as an explicit error so operators see
+		// the problem instead of assuming "no findings".
+		return nil, fmt.Errorf("cdxgen produced no output (check installation)")
 	}
 
 	// cdxgen frequently exits non-zero even with valid output; ignore exit code if we have data.
@@ -196,24 +197,9 @@ func manifestFile(targetPath, purl string) string {
 
 // findBinary locates the cdxgen binary.
 func (e *Engine) findBinary(extraDirs []string) string {
-	for _, dir := range extraDirs {
-		p := filepath.Join(dir, "cdxgen")
-		if isExecutable(p) {
-			return p
-		}
-	}
-
-	if p, err := exec.LookPath("cdxgen"); err == nil {
-		return p
-	}
-
-	return ""
+	return engines.FindBinary(extraDirs, "cdxgen")
 }
 
 func isExecutable(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return !info.IsDir() && info.Mode()&0111 != 0
+	return engines.IsExecutable(path)
 }

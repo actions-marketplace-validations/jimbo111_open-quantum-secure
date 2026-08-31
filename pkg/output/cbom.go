@@ -61,12 +61,16 @@ type cdxCryptoProps struct {
 
 type cdxAlgorithmProps struct {
 	Primitive              string   `json:"primitive,omitempty"`
-	AlgorithmFamily        string   `json:"algorithmFamily,omitempty"`
 	ParameterSetIdentifier string   `json:"parameterSetIdentifier,omitempty"`
 	Curve                  string   `json:"curve,omitempty"`
 	Mode                   string   `json:"mode,omitempty"`
 	ExecutionEnvironment   string   `json:"executionEnvironment,omitempty"`
 	CryptoFunctions        []string `json:"cryptoFunctions,omitempty"`
+	// algorithmFamily is intentionally NOT a field here. CycloneDX 1.7's
+	// algorithmProperties uses additionalProperties:false; any non-standard
+	// field would be rejected by strict validators (Dependency-Track,
+	// cyclonedx-cli). The family lives in component.properties[] as
+	// `oqs:algorithmFamily` — see buildAlgorithmComponent.
 }
 
 type cdxProtocolProps struct {
@@ -288,41 +292,39 @@ func buildAlgorithmComponent(f findings.UnifiedFinding, occurrences []cdxOccurre
 
 	algProps := &cdxAlgorithmProps{
 		Primitive:            mapToCDXPrimitive(alg.Primitive),
-		AlgorithmFamily:      extractFamily(alg.Name),
-		ExecutionEnvironment: "software",
+		ExecutionEnvironment: "software-plain-ram",
 	}
 
 	if alg.KeySize > 0 {
 		algProps.ParameterSetIdentifier = fmt.Sprintf("%d", alg.KeySize)
 	}
 	if alg.Mode != "" {
-		algProps.Mode = strings.ToLower(alg.Mode)
+		algProps.Mode = mapToCDXMode(alg.Mode)
 	}
 	if alg.Curve != "" {
 		algProps.Curve = alg.Curve
 	}
 
-	// Build OQS custom properties
+	// Build OQS custom properties.
+	// algorithmFamily lives here (not in algorithmProperties) because CycloneDX
+	// 1.7's algorithmProperties schema uses additionalProperties:false.
 	var props []cdxProperty
+	if family := extractFamily(alg.Name); family != "" {
+		props = append(props, cdxProperty{Name: "oqs:algorithmFamily", Value: family})
+	}
 	props = append(props, cdxProperty{Name: "oqs:confidence", Value: string(f.Confidence)})
 	props = append(props, cdxProperty{Name: "oqs:source", Value: strings.Join(sources, "+")})
 	props = append(props, cdxProperty{Name: "oqs:reachable", Value: string(f.Reachable)})
 
-	if f.QuantumRisk != "" {
-		props = append(props, cdxProperty{Name: "oqs:policyVerdict", Value: string(f.QuantumRisk)})
-	}
-	if f.Severity != "" {
-		props = append(props, cdxProperty{Name: "oqs:severity", Value: string(f.Severity)})
-	}
-	if f.Recommendation != "" {
-		props = append(props, cdxProperty{Name: "oqs:recommendation", Value: f.Recommendation})
-	}
-	if f.HNDLRisk != "" {
-		props = append(props, cdxProperty{Name: "oqs:hndlRisk", Value: f.HNDLRisk})
-	}
-	if f.MigrationEffort != "" {
-		props = append(props, cdxProperty{Name: "oqs:migrationEffort", Value: f.MigrationEffort})
-	}
+	// Conditional annotations shared with SARIF. See pkg/output/annotations.go.
+	emitFindingAnnotations(f, func(a findingAnnotation) {
+		props = append(props, cdxPropertyFromAnnotation(a))
+	})
+
+	// CBOM-specific annotations: artifactType + detectionMethod, sourceType
+	// (config-scanner OR tls-probe), DataFlow* — not emitted by the shared
+	// helper because SARIF either omits them or surfaces them via different
+	// SARIF mechanisms (codeFlows for DataFlowPath).
 	if f.Location.ArtifactType != "" {
 		props = append(props, cdxProperty{Name: "oqs:artifactType", Value: f.Location.ArtifactType})
 		if f.SourceEngine == "tls-probe" {
@@ -336,15 +338,6 @@ func buildAlgorithmComponent(f findings.UnifiedFinding, occurrences []cdxOccurre
 	}
 	if f.SourceEngine == "tls-probe" {
 		props = append(props, cdxProperty{Name: "oqs:sourceType", Value: "tls-endpoint"})
-	}
-	if f.NegotiatedGroupName != "" {
-		props = append(props, cdxProperty{Name: "oqs:negotiatedGroup", Value: f.NegotiatedGroupName})
-	}
-	if f.PQCPresent {
-		props = append(props, cdxProperty{Name: "oqs:pqcPresent", Value: "true"})
-	}
-	if f.PQCMaturity != "" {
-		props = append(props, cdxProperty{Name: "oqs:pqcMaturity", Value: f.PQCMaturity})
 	}
 
 	if len(f.DataFlowPath) > 0 {
@@ -389,6 +382,14 @@ func buildAlgorithmComponent(f findings.UnifiedFinding, occurrences []cdxOccurre
 }
 
 // buildDependencyComponent creates a CycloneDX component for a library dependency.
+//
+// Per CycloneDX 1.7 §cryptoProperties, assetType is restricted to the enum
+// {algorithm, certificate, protocol, related-crypto-material}. A dependency
+// is a library — not a cryptographic asset — so we emit it as
+// component.type "library" (a top-level component-type enum value) and omit
+// cryptoProperties entirely. The library's relationship to crypto algorithms
+// is preserved via the dependency graph (buildCBOMDependencies) and the
+// "oqs:source"/"oqs:policyVerdict"/etc. component-level properties below.
 func buildDependencyComponent(f findings.UnifiedFinding, scanTarget string) cdxComponent {
 	dep := f.Dependency
 	bomRef := generateBOMRef("lib", dep.Library, 0, "")
@@ -422,12 +423,9 @@ func buildDependencyComponent(f findings.UnifiedFinding, scanTarget string) cdxC
 	}
 
 	return cdxComponent{
-		Type:   "cryptographic-asset",
+		Type:   "library",
 		BOMRef: bomRef,
 		Name:   dep.Library,
-		CryptoProperties: &cdxCryptoProps{
-			AssetType: "library",
-		},
 		Evidence: &cdxEvidence{
 			Occurrences: []cdxOccurrence{occ},
 		},
@@ -483,7 +481,14 @@ func algorithmGroupKey(f findings.UnifiedFinding) string {
 	return fmt.Sprintf("%s|%d|%s|%s", a.Name, a.KeySize, a.Mode, a.Curve)
 }
 
-// mapToCDXPrimitive maps our primitive names to CycloneDX 1.7 primitive taxonomy.
+// mapToCDXPrimitive maps our primitive names to the CycloneDX 1.7
+// algorithmProperties.primitive enum. The schema strictly enforces the enum
+// (additionalProperties: false → unrecognised values fail validation), so
+// any value we don't recognise falls back to "unknown".
+//
+// CycloneDX 1.7 enum (per bom-1.7.schema.json):
+//   drbg, mac, block-cipher, stream-cipher, signature, hash, pke, xof, kdf,
+//   key-agree, kem, ae, combiner, key-wrap, other, unknown.
 func mapToCDXPrimitive(primitive string) string {
 	switch strings.ToLower(primitive) {
 	case "symmetric", "block-cipher":
@@ -508,11 +513,44 @@ func mapToCDXPrimitive(primitive string) string {
 		return "kem"
 	case "xof":
 		return "xof"
-	case "rng", "random", "prng", "csprng":
-		return "other"
+	case "rng", "random", "prng", "csprng", "drbg":
+		// CycloneDX 1.7 has a dedicated "drbg" primitive; older mappings used
+		// "other" but drbg is the schema-correct value for deterministic RNGs.
+		return "drbg"
+	case "key-wrap", "kw":
+		return "key-wrap"
+	case "combiner":
+		return "combiner"
+	case "":
+		return "unknown"
 	default:
-		return primitive
+		return "unknown"
 	}
+}
+
+// cdxModeEnum is the CycloneDX 1.7 algorithmProperties.mode enum. Anything
+// outside this set fails schema validation, so unrecognised modes coming
+// from an engine fall back to "other".
+var cdxModeEnum = map[string]struct{}{
+	"cbc":     {},
+	"ecb":     {},
+	"ccm":     {},
+	"gcm":     {},
+	"cfb":     {},
+	"ofb":     {},
+	"ctr":     {},
+	"other":   {},
+	"unknown": {},
+}
+
+// mapToCDXMode normalises a mode-of-operation string to the CycloneDX 1.7
+// algorithmProperties.mode enum. Unknown values map to "other".
+func mapToCDXMode(mode string) string {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if _, ok := cdxModeEnum[m]; ok {
+		return m
+	}
+	return "other"
 }
 
 // extractFamily returns the algorithm family from a full algorithm name.
