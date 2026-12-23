@@ -23,7 +23,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -63,7 +63,7 @@ jobs:
             goarch: amd64
             ext: '.exe'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -104,7 +104,7 @@ jobs:
       id-token: write      # keyless signing and provenance (OIDC)
       attestations: write  # store the build provenance attestation
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -184,7 +184,7 @@ jobs:
       contents: read
       packages: write  # push container image to ghcr.io
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       # linux/arm64 is built under emulation.
       - name: Set up QEMU
