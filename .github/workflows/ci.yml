@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Daily: a vulnerability published against a dependency or the Go standard
+  # library must surface without waiting for the next push. Only the test
+  # and govulncheck jobs run on the schedule.
+  schedule:
+    - cron: "23 5 * * *"
 
 permissions:
   contents: read
@@ -14,12 +19,15 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # go.mod names the minimum Go; build and test with the newest
+          # patch release of that line so standard-library fixes apply.
+          check-latest: true
 
       - name: Vet
         run: go vet ./...
@@ -30,18 +38,272 @@ jobs:
       - name: Build
         run: go build -o oqs-scanner ./cmd/oqs-scanner/
 
+  govulncheck:
+    # Reports known vulnerabilities in the standard library and in
+    # dependencies that the scanner's code actually reaches.
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: golang/govulncheck-action@v1
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          go-package: ./...
+
+  lint:
+    # Configuration: .golangci.yml. only-new-issues keeps the gate on the
+    # lines a change touches, so existing findings do not block unrelated
+    # pull requests.
+    name: golangci-lint
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read  # only-new-issues reads the pull request diff
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.5
+          only-new-issues: true
+
+  action-entrypoint:
+    name: Action entrypoint (default inputs)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # go.mod names the minimum Go; build and test with the newest
+          # patch release of that line so standard-library fixes apply.
+          check-latest: true
+
+      # Runs entrypoint.sh with the runs.args list from action.yml, every
+      # input at its declared default, against a fixture directory. Exit
+      # code 2 means "the scan could not run" — a default-configured Action
+      # must never do that.
+      - name: Entrypoint with default action inputs must not exit 2
+        run: go test -count=1 -v -run 'TestActionEntrypoint|TestActionYAML' ./cmd/oqs-scanner/
+
+      # shellcheck ships on the ubuntu-latest runner image.
+      - name: Shellcheck entrypoint.sh
+        run: shellcheck --shell=sh --severity=error entrypoint.sh
+
+      # install.sh is a bash script (set -o pipefail), piped from curl by
+      # users; a warning there is worth failing on.
+      - name: Shellcheck install.sh
+        run: shellcheck --shell=bash --severity=warning install.sh
+
+      # Runs install.sh against stubbed release assets: it must refuse to
+      # install when the checksum cannot be verified.
+      - name: install.sh fails closed without a verifiable checksum
+        run: go test -count=1 -v -run 'TestInstallScript' ./cmd/oqs-scanner/
+
+  engine-e2e:
+    name: Rule packs against real ast-grep and semgrep
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # go.mod names the minimum Go; build and test with the newest
+          # patch release of that line so standard-library fixes apply.
+          check-latest: true
+
+      # The same pinned release `oqs-scanner engines install astgrep` and the
+      # Dockerfile use: URL and SHA-256 come from the engine manifest, so the
+      # three cannot drift (TestAstGrepVersionPinsAgree guards the Dockerfile).
+      - name: Install pinned ast-grep from the engine manifest
+        run: |
+          set -eu
+          manifest=pkg/enginemgr/manifest.json
+          url=$(jq -er '.engines.astgrep.platforms["linux/amd64"].url' "$manifest")
+          sha=$(jq -er '.engines.astgrep.platforms["linux/amd64"].sha256' "$manifest")
+          curl -fsSL "$url" -o "$RUNNER_TEMP/ast-grep.zip"
+          echo "$sha  $RUNNER_TEMP/ast-grep.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ast-grep"
+          unzip -o "$RUNNER_TEMP/ast-grep.zip" ast-grep -d "$RUNNER_TEMP/ast-grep"
+          chmod +x "$RUNNER_TEMP/ast-grep/ast-grep"
+          echo "$RUNNER_TEMP/ast-grep" >> "$GITHUB_PATH"
+
+      # Every embedded rule has a positive and a negative example in
+      # pkg/engines/astgrep/testdata/corpus; the findings must equal the
+      # corpus markers exactly.
+      - name: ast-grep rules over the fixture corpus
+        env:
+          OQS_ASTGREP_E2E: "1"
+        run: |
+          ast-grep --version
+          go test -count=1 -v -run 'TestE2E_' ./pkg/engines/astgrep/
+
+      # The Python e2e steps run on uv-managed CPython rather than the
+      # runner's default python3: that moves (3.14 at the time of writing)
+      # and semgrep 1.113.0's pinned protobuf does not import on 3.14.
+      - name: Install pinned uv
+        run: pipx install uv==0.13.12
+
+      # Same version as the Dockerfile (TestSemgrepVersionPinsAgree), on the
+      # same Python minor (python:3.13-slim). uv venvs carry no setuptools,
+      # and semgrep's OpenTelemetry instrumentation imports pkg_resources.
+      - name: Install pinned semgrep
+        run: |
+          set -eu
+          uv venv -q -p 3.13 --managed-python "$RUNNER_TEMP/sgvenv"
+          uv pip install -q -p "$RUNNER_TEMP/sgvenv/bin/python" semgrep==1.113.0 setuptools==75.8.0
+          echo "$RUNNER_TEMP/sgvenv/bin" >> "$GITHUB_PATH"
+
+      - name: semgrep accepts the embedded rules and the scanner's flags
+        env:
+          OQS_SEMGREP_E2E: "1"
+        run: |
+          semgrep --version
+          go test -count=1 -v -run 'TestE2E_' ./pkg/engines/semgrep/
+
+      # A real, independent SSH implementation with native hybrid ML-KEM key
+      # exchange: the probe must parse its KEXINIT and classify the three
+      # mlkem* methods quantum-safe and the classical ones vulnerable.
+      - name: ssh-probe against a live AsyncSSH server
+        env:
+          OQS_SSH_E2E: "1"
+          OQS_SSH_E2E_PYTHON: ${{ runner.temp }}/sshvenv/bin/python
+        run: |
+          set -eu
+          uv venv -q -p 3.12 --managed-python "$RUNNER_TEMP/sshvenv"
+          uv pip install -q -p "$RUNNER_TEMP/sshvenv/bin/python" asyncssh==2.24.2
+          go test -count=1 -v -run 'TestE2E_' ./pkg/engines/sshprobe/
+
+      # TLS servers authenticated with real ML-DSA-44/65/87 certificates,
+      # alone and next to a classical certificate. The runner's system
+      # OpenSSL is 3.0, so the server runs on uv's standalone CPython, which
+      # bundles OpenSSL 3.5. A skip here would hide a regression, so the
+      # step checks the OpenSSL version first and fails on any skip.
+      - name: tls-probe against live OpenSSL 3.5 ML-DSA servers
+        env:
+          OQS_TLS_MLDSA_E2E: "1"
+          OQS_TLS_MLDSA_E2E_PYTHON: ${{ runner.temp }}/mldsavenv/bin/python
+        run: |
+          set -euo pipefail
+          uv venv -q -p 3.13 --managed-python "$RUNNER_TEMP/mldsavenv"
+          uv pip install -q -p "$RUNNER_TEMP/mldsavenv/bin/python" cryptography==51.0.0
+          "$OQS_TLS_MLDSA_E2E_PYTHON" -c 'import ssl, sys; print(ssl.OPENSSL_VERSION); sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5))'
+          go test -count=1 -v -run 'TestE2E_' ./pkg/engines/tlsprobe/ | tee "$RUNNER_TEMP/mldsa.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/mldsa.log"; then
+            echo "ML-DSA e2e test skipped; it must run in CI" >&2
+            exit 1
+          fi
+
+  third-party-engines:
+    name: Third-party engines against upstream releases
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # cipherscope, cryptoscan, cryptodeps and cbomkit-theia are separate
+      # projects that users install themselves. This job installs the
+      # releases the engine manifest names and runs each adapter against the
+      # real binary, so a change in an upstream command line or output
+      # format, or in an adapter, fails here.
+
+      # cbomkit-theia's go.mod asks for a newer Go than this repository's, so
+      # it is built first with its own toolchain; the next setup-go step puts
+      # the repository's Go back on PATH for the tests.
+      - name: Set up Go for building cbomkit-theia
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Install pinned cbomkit-theia
+        run: |
+          set -eu
+          ver=$(jq -er '.engines["cbomkit-theia"].version' pkg/enginemgr/manifest.json)
+          GOBIN="$RUNNER_TEMP/engines/bin" go install "github.com/cbomkit/cbomkit-theia@v$ver"
+          echo "$RUNNER_TEMP/engines/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # go.mod names the minimum Go; build and test with the newest
+          # patch release of that line so standard-library fixes apply.
+          check-latest: true
+
+      # Release tarballs, each checked against the SHA-256 the manifest pins
+      # (the value in the release's checksums.txt).
+      - name: Install pinned cryptoscan and cryptodeps from the engine manifest
+        run: |
+          set -eu
+          manifest=pkg/enginemgr/manifest.json
+          mkdir -p "$RUNNER_TEMP/engines/bin"
+          for engine in cryptoscan cryptodeps; do
+            url=$(jq -er --arg e "$engine" '.engines[$e].platforms["linux/amd64"].url' "$manifest")
+            sha=$(jq -er --arg e "$engine" '.engines[$e].platforms["linux/amd64"].sha256' "$manifest")
+            member=$(jq -er --arg e "$engine" '.engines[$e].platforms["linux/amd64"].archivePath' "$manifest")
+            curl -fsSL "$url" -o "$RUNNER_TEMP/$engine.tar.gz"
+            echo "$sha  $RUNNER_TEMP/$engine.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/$engine.tar.gz" -C "$RUNNER_TEMP/engines/bin" "$member"
+            chmod +x "$RUNNER_TEMP/engines/bin/$member"
+          done
+
+      - name: Install pinned cipherscope
+        run: |
+          set -eu
+          ver=$(jq -er '.engines.cipherscope.version' pkg/enginemgr/manifest.json)
+          cargo install --git https://github.com/script3r/cipherscope --tag "v$ver" --locked --root "$RUNNER_TEMP/engines"
+
+      # A skip here would hide a broken adapter, so the step fails on any.
+      - name: Adapters against the real binaries
+        env:
+          OQS_CIPHERSCOPE_E2E: "1"
+          OQS_CRYPTOSCAN_E2E: "1"
+          OQS_CRYPTODEPS_E2E: "1"
+          OQS_CBOMKIT_E2E: "1"
+        run: |
+          set -euo pipefail
+          cipherscope --version
+          cryptoscan --version
+          cryptodeps version
+          command -v cbomkit-theia
+          go test -count=1 -v -run 'TestE2E_' \
+            ./pkg/engines/cipherscope/ ./pkg/engines/cryptoscan/ \
+            ./pkg/engines/cryptodeps/ ./pkg/engines/cbomkit/ | tee "$RUNNER_TEMP/third-party.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/third-party.log"; then
+            echo "a third-party engine e2e test skipped; they must all run in CI" >&2
+            exit 1
+          fi
+
   bench:
     name: Benchmark Regression
     runs-on: ubuntu-latest
     # Only run on pull requests - pushes to main update the baseline instead.
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # go.mod names the minimum Go; build and test with the newest
+          # patch release of that line so standard-library fixes apply.
+          check-latest: true
 
       - name: Compare benchmarks against baseline
         run: |

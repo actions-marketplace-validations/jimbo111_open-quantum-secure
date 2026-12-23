@@ -127,6 +127,12 @@ func MergeConfigs(global, project Config) Config {
 	if project.Policy.MinQRS != 0 {
 		merged.Policy.MinQRS = project.Policy.MinQRS
 	}
+	if project.Policy.MinAgility != 0 {
+		merged.Policy.MinAgility = project.Policy.MinAgility
+	}
+	if project.Policy.Rules != nil {
+		merged.Policy.Rules = project.Policy.Rules
+	}
 
 	// Upload
 	if project.Upload.AutoUpload {

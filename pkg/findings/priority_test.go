@@ -1,6 +1,7 @@
 package findings
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -191,7 +192,21 @@ func TestIsTestFile(t *testing.T) {
 		{"crypto.spec.js", true},
 		{"crypto.spec.ts", true},
 		{"crypto.spec.tsx", true},
-		{"test_utils.py", false}, // prefix "test_" is not a test file suffix
+		{"test_utils.py", true}, // pytest collects test_*.py
+		{"conftest.py", true},
+		{"src/main/java/AppTest.java", true},
+		{"src/main/java/CryptoTests.java", true},
+		{"src/main/java/Contest.java", false},
+		{"src/main/java/Test.java", false},
+		{"Api/CryptoTests.cs", true},
+		{"Api/Latest.cs", false},
+		{"web/crypto.test.mjs", true},
+		{"spec/models/key_spec.rb", true},
+		{"pkg/fixtures/key.go", true},
+		{"examples/tls/main.go", true},
+		{"pkg/examples.go", false},
+		{"pkg/contest/main.go", false},
+		{"pkg/latest/main.go", false},
 		{"auth_test.py", true},
 		{"src/test/java/App.java", true},
 		{"src/tests/crypto.go", true},
@@ -254,7 +269,7 @@ func TestMarkTestAndGenerated(t *testing.T) {
 		{Location: Location{File: "testdata/crypto.go"}},
 	}
 
-	MarkTestAndGenerated(ff)
+	MarkTestAndGenerated(ff, "")
 
 	if ff[0].TestFile || ff[0].GeneratedFile {
 		t.Error("auth.go should not be marked")
@@ -310,6 +325,39 @@ func TestConfidenceRank(t *testing.T) {
 	for _, tt := range tests {
 		if got := confidenceRank(tt.conf); got != tt.rank {
 			t.Errorf("confidenceRank(%q) = %d, want %d", tt.conf, got, tt.rank)
+		}
+	}
+}
+
+// Only the part of the path inside the scan root decides whether a file is a
+// test or generated file.
+func TestMarkTestAndGenerated_RelativeToScanRoot(t *testing.T) {
+	root := filepath.FromSlash("/home/ci/test/gen/proj")
+	in := func(rel string) string { return filepath.Join(root, filepath.FromSlash(rel)) }
+	ff := []UnifiedFinding{
+		{Location: Location{File: in("src/auth.go")}},
+		{Location: Location{File: in("src/auth_test.go")}},
+		{Location: Location{File: in("test/helper.go")}},
+		{Location: Location{File: in("internal/gen/api.go")}},
+		{Location: Location{File: "(tls-probe)/test/host:443#kex"}},
+		{Location: Location{File: filepath.FromSlash("/elsewhere/tests/x.go")}},
+		{Location: Location{File: root}},
+	}
+	MarkTestAndGenerated(ff, root)
+
+	want := []struct{ test, gen bool }{
+		{false, false},
+		{true, false},
+		{true, false},
+		{false, true},
+		{false, false},
+		{true, false}, // outside the scan root: judged on the path as reported
+		{false, false},
+	}
+	for i, w := range want {
+		if ff[i].TestFile != w.test || ff[i].GeneratedFile != w.gen {
+			t.Errorf("%s: test=%v gen=%v, want test=%v gen=%v",
+				ff[i].Location.File, ff[i].TestFile, ff[i].GeneratedFile, w.test, w.gen)
 		}
 	}
 }

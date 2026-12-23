@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -109,68 +111,133 @@ func flattenYAMLNodeRec(node *yaml.Node, prefix string, out *[]KeyValue, seen ma
 	}
 }
 
-// parseJSON flattens a JSON object into dotted key-value pairs. Only string
-// and numeric leaf values are captured. Line numbers are not available from
-// the standard library decoder so they are left as 0.
+// parseJSON flattens a JSON document into dotted key-value pairs, in
+// document order. String, number and boolean leaves are captured, each with
+// the line its value is on (the decoder's byte offset after the value,
+// mapped to a line), so findings in JSON files point at a line like those
+// in every other format.
+//
+// Only the first JSON value in data is read; a document that is not valid
+// JSON yields an error and no pairs.
 func parseJSON(data []byte) ([]KeyValue, error) {
-	var raw interface{}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber() // preserve numeric precision
-	if err := dec.Decode(&raw); err != nil {
+	p := jsonFlattener{dec: dec, lines: newLineIndex(data)}
+	if err := p.value("", 0); err != nil {
 		return nil, fmt.Errorf("json parse: %w", err)
 	}
-	var kvs []KeyValue
-	flattenJSONValue(raw, "", &kvs)
-	return kvs, nil
+	return p.out, nil
 }
 
-// maxJSONDepth limits recursion depth to prevent stack overflow from deeply nested JSON.
+// maxJSONDepth limits how deep values are captured; deeper ones are still
+// consumed (the decoder is iterative) but not recorded.
 const maxJSONDepth = 64
 
 // maxJSONEntries limits total output entries (same bound as YAML).
 const maxJSONEntries = 100_000
 
-// flattenJSONValue recursively walks a decoded JSON value with depth and entry limits.
-func flattenJSONValue(v interface{}, prefix string, out *[]KeyValue) {
-	flattenJSONValueRec(v, prefix, out, 0)
+// lineIndex maps a byte offset to a 1-based line number.
+type lineIndex struct{ newlines []int }
+
+func newLineIndex(data []byte) lineIndex {
+	var idx lineIndex
+	for i, c := range data {
+		if c == '\n' {
+			idx.newlines = append(idx.newlines, i)
+		}
+	}
+	return idx
 }
 
-func flattenJSONValueRec(v interface{}, prefix string, out *[]KeyValue, depth int) {
-	if depth > maxJSONDepth || len(*out) >= maxJSONEntries {
+// line returns the line of the byte just before offset (the last byte of
+// the token the decoder has consumed).
+func (idx lineIndex) line(offset int64) int {
+	pos := int(offset) - 1
+	return sort.SearchInts(idx.newlines, pos) + 1
+}
+
+// jsonFlattener walks a JSON token stream.
+type jsonFlattener struct {
+	dec   *json.Decoder
+	lines lineIndex
+	out   []KeyValue
+}
+
+func (p *jsonFlattener) emit(key, value string, depth int) {
+	if key == "" || depth > maxJSONDepth || len(p.out) >= maxJSONEntries {
 		return
 	}
-	switch val := v.(type) {
-	case map[string]interface{}:
-		for k, child := range val {
-			key := k
-			if prefix != "" {
-				key = prefix + "." + k
-			}
-			flattenJSONValueRec(child, key, out, depth+1)
+	p.out = append(p.out, KeyValue{Key: key, Value: value, Line: p.lines.line(p.dec.InputOffset())})
+}
+
+// maxJSONNesting is the nesting depth at which a document is rejected, as
+// encoding/json's own Unmarshal does: the walk below recurses once per
+// level, and a file of nothing but "[" must not be able to exhaust the
+// stack.
+const maxJSONNesting = 10000
+
+// value consumes one JSON value whose key path is prefix.
+func (p *jsonFlattener) value(prefix string, depth int) error {
+	if depth > maxJSONNesting {
+		return errors.New("exceeded max depth")
+	}
+	tok, err := p.dec.Token()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return io.ErrUnexpectedEOF
 		}
-	case []interface{}:
-		for i, child := range val {
-			key := fmt.Sprintf("%s[%d]", prefix, i)
-			flattenJSONValueRec(child, key, out, depth+1)
+		return err
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			for p.dec.More() {
+				keyTok, err := p.dec.Token()
+				if err != nil {
+					return err
+				}
+				k, ok := keyTok.(string)
+				if !ok {
+					return fmt.Errorf("unexpected object key %v", keyTok)
+				}
+				key := k
+				if prefix != "" {
+					key = prefix + "." + k
+				}
+				if depth >= maxJSONDepth {
+					key = "" // too deep to record: do not build the path
+				}
+				if err := p.value(key, depth+1); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for i := 0; p.dec.More(); i++ {
+				key := ""
+				if depth < maxJSONDepth {
+					key = prefix + "[" + strconv.Itoa(i) + "]"
+				}
+				if err := p.value(key, depth+1); err != nil {
+					return err
+				}
+			}
+		default:
+			return fmt.Errorf("unexpected delimiter %q", v)
+		}
+		// The closing delimiter.
+		if _, err := p.dec.Token(); err != nil {
+			return err
 		}
 	case string:
-		if prefix != "" {
-			*out = append(*out, KeyValue{Key: prefix, Value: val, Line: 0})
-		}
+		p.emit(prefix, v, depth)
 	case json.Number:
-		if prefix != "" {
-			*out = append(*out, KeyValue{Key: prefix, Value: val.String(), Line: 0})
-		}
+		p.emit(prefix, v.String(), depth)
 	case bool:
-		if prefix != "" {
-			s := "false"
-			if val {
-				s = "true"
-			}
-			*out = append(*out, KeyValue{Key: prefix, Value: s, Line: 0})
-		}
-	// nil / other types: skip
+		p.emit(prefix, strconv.FormatBool(v), depth)
 	}
+	// null: nothing to record.
+	return nil
 }
 
 // parseProperties parses a Java-style .properties file. Supported syntax:
@@ -356,7 +423,7 @@ func flattenTOMLValue(v interface{}, prefix string, out *[]KeyValue, depth int) 
 			}
 			*out = append(*out, KeyValue{Key: prefix, Value: s, Line: 0})
 		}
-	// nil, toml.LocalDate, toml.LocalTime, toml.LocalDatetime, time.Time: skip
+		// nil, toml.LocalDate, toml.LocalTime, toml.LocalDatetime, time.Time: skip
 	}
 }
 
@@ -462,7 +529,7 @@ func parseXML(data []byte) ([]KeyValue, error) {
 				Line:  0,
 			})
 
-		// xml.Comment, xml.ProcInst, xml.Directive: intentionally skipped.
+			// xml.Comment, xml.ProcInst, xml.Directive: intentionally skipped.
 		}
 	}
 
@@ -934,36 +1001,75 @@ func stripQuotes(s string) string {
 }
 
 // parseDirectives parses nginx / Apache / OpenSSH directive-style configs.
-// Line syntax is:
+// Statement syntax is:
 //
-//	directive value1 value2;   (nginx — semicolon-terminated)
-//	Directive value1 value2    (Apache httpd / sshd_config / ssh_config)
+//	directive value1 value2;   (nginx — semicolon-terminated, may span lines)
+//	Directive value1 value2    (Apache httpd / sshd_config / ssh_config —
+//	                            one per line, '\' continues onto the next)
 //
-// The first whitespace-delimited token is the key; the remainder of the line
-// (arguments joined by single spaces) is the value. Block openers/closers
-// ("server {", "}", "<VirtualHost ...>", "</VirtualHost>") and comments are
-// skipped. Nesting is intentionally flattened: crypto directives
-// (ssl_protocols, SSLCipherSuite, KexAlgorithms, ...) are globally unique
-// enough that block context adds nothing to vocabulary matching.
+// The first whitespace-delimited token is the key; the remainder of the
+// statement (arguments joined by single spaces) is the value, attributed to
+// the line the statement STARTS on. Block openers/closers ("server {", "}",
+// "<VirtualHost ...>", "</VirtualHost>") and comments are skipped. Nesting is
+// intentionally flattened: crypto directives (ssl_protocols, SSLCipherSuite,
+// KexAlgorithms, ...) are globally unique enough that block context adds
+// nothing to vocabulary matching.
+//
+// Multi-line statements matter because long cipher lists are routinely
+// wrapped; reading only the first line silently dropped every suite after
+// the wrap.
 func parseDirectives(data []byte) ([]KeyValue, error) {
 	var kvs []KeyValue
 	lines := splitLines(data)
-	for lineNum, raw := range lines {
+
+	// nginx terminates statements with ';'; Apache and OpenSSH never end a
+	// line with one. The syntax is decided per file so that an unterminated
+	// Apache line is not joined with everything after it.
+	nginxStyle := false
+	for _, raw := range lines {
+		if strings.HasSuffix(stripDirectiveComment(raw), ";") {
+			nginxStyle = true
+			break
+		}
+	}
+
+	// maxJoin bounds how many physical lines one statement may span, so a
+	// missing ';' cannot swallow the rest of the file.
+	const maxJoin = 64
+
+	for i := 0; i < len(lines); i++ {
 		if len(kvs) >= maxHCLEntries {
 			break
 		}
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
+		startLine := i + 1
+		line := stripDirectiveComment(lines[i])
+		if line == "" {
 			continue
 		}
 		// Apache section tags: <VirtualHost *:443> / </VirtualHost>.
 		if strings.HasPrefix(line, "<") {
 			continue
 		}
-		// Strip trailing inline comment (nginx/apache/sshd all use #).
-		if ci := strings.Index(line, " #"); ci >= 0 {
-			line = strings.TrimSpace(line[:ci])
+
+		if nginxStyle {
+			for n := 1; n < maxJoin && i+1 < len(lines) && !directiveStatementEnds(line); n++ {
+				next := stripDirectiveComment(lines[i+1])
+				if strings.HasPrefix(next, "}") {
+					break // unterminated statement at end of block
+				}
+				i++
+				if next != "" {
+					line += " " + next
+				}
+			}
+		} else {
+			for n := 1; n < maxJoin && i+1 < len(lines) && strings.HasSuffix(line, "\\"); n++ {
+				i++
+				line = strings.TrimSpace(strings.TrimSuffix(line, "\\")) + " " + stripDirectiveComment(lines[i])
+			}
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\\"))
 		}
+
 		// Strip nginx block opener and statement terminator.
 		line = strings.TrimSpace(strings.TrimSuffix(line, "{"))
 		line = strings.TrimSpace(strings.TrimSuffix(line, ";"))
@@ -972,6 +1078,18 @@ func parseDirectives(data []byte) ([]KeyValue, error) {
 		}
 
 		fields := strings.Fields(line)
+		// OpenSSH also accepts "Keyword=value" and "Keyword = value".
+		if eq := strings.IndexByte(fields[0], '='); eq > 0 {
+			rest := fields[0][eq+1:]
+			fields[0] = fields[0][:eq]
+			if rest != "" {
+				fields = append([]string{fields[0], rest}, fields[1:]...)
+			}
+		} else if len(fields) > 2 && fields[1] == "=" {
+			fields = append(fields[:1], fields[2:]...)
+		} else if len(fields) > 1 && strings.HasPrefix(fields[1], "=") && len(fields[1]) > 1 {
+			fields[1] = fields[1][1:]
+		}
 		if len(fields) < 2 {
 			// Bare block name ("server", "http") or argument-less directive.
 			continue
@@ -984,8 +1102,40 @@ func parseDirectives(data []byte) ([]KeyValue, error) {
 		kvs = append(kvs, KeyValue{
 			Key:   key,
 			Value: value,
-			Line:  lineNum + 1,
+			Line:  startLine,
 		})
 	}
 	return kvs, nil
+}
+
+// stripDirectiveComment trims a directive line and removes its comment. A
+// '#' starts a comment at the beginning of the line, after whitespace, or
+// directly after a ';' ("ssl_protocols TLSv1.3;# note"), unless it is inside
+// quotes.
+func stripDirectiveComment(raw string) string {
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote != 0:
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#':
+			if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' || raw[i-1] == ';' {
+				return strings.TrimSpace(raw[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(raw)
+}
+
+// directiveStatementEnds reports whether an nginx statement is complete: it
+// ends with ';', or opens or closes a block.
+func directiveStatementEnds(line string) bool {
+	return strings.HasSuffix(line, ";") || strings.HasSuffix(line, "{") || strings.HasSuffix(line, "}")
 }

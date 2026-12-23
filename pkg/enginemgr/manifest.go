@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"sort"
 	"time"
 )
 
@@ -21,7 +22,13 @@ type Manifest struct {
 	Engines       map[string]ManifestEngine `json:"engines"`
 }
 
-// ManifestEngine describes a downloadable engine entry.
+// ManifestEngine describes an engine's pinned upstream release.
+//
+// With DownloadSupported, `engines install` downloads Platforms[os/arch].
+// Without it the engine is installed by hand (InstallHintOverride); any
+// Platforms entries are then the pinned release artifacts CI installs to run
+// the adapter's end-to-end tests (.github/workflows/ci.yml), and are not
+// offered for download.
 type ManifestEngine struct {
 	Version             string                      `json:"version"`
 	DownloadSupported   bool                        `json:"downloadSupported"`
@@ -31,9 +38,41 @@ type ManifestEngine struct {
 }
 
 // ManifestPlatform describes a platform-specific binary download.
+//
+// When Archive is empty the URL serves the bare executable. Upstream projects
+// (ast-grep, syft) publish archives instead; for those Archive names the
+// format ("zip" or "tar.gz") and ArchivePath the member to install (default:
+// the engine's binary name, with ".exe" on Windows). SHA256 always covers the
+// downloaded file itself — the archive, not the extracted member — so it can
+// be checked against the upstream project's published checksums.
 type ManifestPlatform struct {
-	URL    string `json:"url"`
-	SHA256 string `json:"sha256"`
+	URL         string `json:"url"`
+	SHA256      string `json:"sha256"`
+	Archive     string `json:"archive,omitempty"`
+	ArchivePath string `json:"archivePath,omitempty"`
+}
+
+// PlaceholderSHA256 is the sentinel for "hash not computed yet". Entries
+// carrying it (or an empty hash) are refused at install time.
+const PlaceholderSHA256 = "placeholder"
+
+// UnverifiedEntries lists "engine/platform" keys of downloadable manifest
+// entries without a real SHA-256, sorted. A release must have none: such
+// entries make `engines install` refuse to install the engine.
+func (m *Manifest) UnverifiedEntries() []string {
+	var out []string
+	for name, e := range m.Engines {
+		if !e.DownloadSupported {
+			continue
+		}
+		for plat, p := range e.Platforms {
+			if p.SHA256 == "" || p.SHA256 == PlaceholderSHA256 {
+				out = append(out, name+"/"+plat)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // PlatformKey returns the manifest key for the current OS/arch (e.g. "darwin/arm64").
@@ -58,23 +97,48 @@ func LoadEmbeddedManifest() (*Manifest, error) {
 	return parseManifest(embeddedManifest)
 }
 
-// LoadManifest fetches a remote manifest from url. If the fetch fails or url is
-// empty, it falls back to the embedded manifest. The remoteErr return value
-// contains the remote fetch error (if any) for diagnostic logging by callers.
+// LoadOptions tunes LoadManifestWithOptions.
+type LoadOptions struct {
+	// AllowUnpinnedRemote accepts engines, newer versions and platforms from
+	// a remote manifest that the embedded manifest does not pin. It never
+	// relaxes the rollback or checksum-mismatch checks.
+	AllowUnpinnedRemote bool
+}
+
+// LoadManifest is LoadManifestWithOptions with the default (strict) options.
 func LoadManifest(ctx context.Context, url string, client *http.Client) (manifest *Manifest, fallback bool, remoteErr error, err error) {
-	if url != "" && client != nil {
-		m, fetchErr := fetchRemoteManifest(ctx, url, client)
-		if fetchErr == nil {
-			return m, false, nil, nil // remote success
-		}
-		remoteErr = fetchErr
-		// Fall back to embedded on any remote failure.
-	}
-	m, err := LoadEmbeddedManifest()
+	return LoadManifestWithOptions(ctx, url, client, LoadOptions{})
+}
+
+// LoadManifestWithOptions returns the engine manifest to install from.
+//
+// With an empty url (the default) or a nil client it returns the manifest
+// embedded in the binary, with fallback=true. With a url it fetches the remote
+// manifest and validates it against the embedded one (ValidateRemoteManifest):
+// the embedded manifest is the trust root, so the remote may not change a
+// pinned checksum or roll a version back, and may only add what is not pinned
+// when opts.AllowUnpinnedRemote is set.
+//
+// A fetch failure (network, HTTP status, malformed JSON) falls back to the
+// embedded manifest and is reported in remoteErr. A validation failure is a
+// hard error (a *ManifestValidationError in err): the remote manifest was
+// reachable and is wrong, so it is never papered over with a silent fallback.
+func LoadManifestWithOptions(ctx context.Context, url string, client *http.Client, opts LoadOptions) (manifest *Manifest, fallback bool, remoteErr error, err error) {
+	embedded, err := LoadEmbeddedManifest()
 	if err != nil {
-		return nil, false, remoteErr, err
+		return nil, false, nil, err
 	}
-	return m, true, remoteErr, nil // fallback
+	if url == "" || client == nil {
+		return embedded, true, nil, nil
+	}
+	remote, fetchErr := fetchRemoteManifest(ctx, url, client)
+	if fetchErr != nil {
+		return embedded, true, fetchErr, nil
+	}
+	if err := ValidateRemoteManifest(remote, embedded, opts.AllowUnpinnedRemote); err != nil {
+		return nil, false, nil, err
+	}
+	return remote, false, nil, nil
 }
 
 // fetchRemoteManifest downloads and parses a manifest from the given URL.

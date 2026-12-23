@@ -12,21 +12,28 @@ COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o /oqs-scanner ./cmd/oqs-scanner/
 
 # Stage 2: Runtime with semgrep + ast-grep
-FROM python:3.12-slim
+FROM python:3.13-slim
 
-# Install semgrep (pinned version)
-RUN pip install --no-cache-dir semgrep==1.113.0 && \
+# Install semgrep (pinned version). setuptools is pinned with it: semgrep's
+# OpenTelemetry instrumentation imports pkg_resources, which setuptools 81+
+# removed. `semgrep --version` fails the build if semgrep cannot start.
+RUN pip install --no-cache-dir semgrep==1.113.0 setuptools==75.8.0 && \
+    semgrep --version && \
     rm -rf /root/.cache
 
 # Install runtime dependencies that must persist:
 #   curl — PR comments, webhooks (entrypoint.sh)
 #   jq   — JSON parsing for PR comment idempotency
 #   ca-certificates — HTTPS for curl and oqs-scanner API calls
+#   git  — diff mode (changed files/lines, base-ref fetch), repo-root-relative
+#          SARIF paths and project inference
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates jq unzip && \
+    curl ca-certificates jq unzip git && \
     rm -rf /var/lib/apt/lists/*
 
-# Install ast-grep from prebuilt binary (pinned version, not latest)
+# Install ast-grep from prebuilt binary (pinned version, not latest).
+# `ast-grep --version` fails the build if the download or unzip did not
+# produce a working binary.
 ARG AST_GREP_VERSION=0.38.0
 RUN DPKG_ARCH=$(dpkg --print-architecture) && \
     case "$DPKG_ARCH" in \
@@ -36,7 +43,8 @@ RUN DPKG_ARCH=$(dpkg --print-architecture) && \
     esac && \
     curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-${AST_ARCH}-unknown-linux-gnu.zip" -o /tmp/ast-grep.zip && \
     unzip -o /tmp/ast-grep.zip -d /usr/local/bin/ && \
-    chmod +x /usr/local/bin/sg /usr/local/bin/ast-grep 2>/dev/null || true && \
+    (chmod +x /usr/local/bin/sg /usr/local/bin/ast-grep 2>/dev/null || true) && \
+    ast-grep --version && \
     rm -f /tmp/ast-grep.zip && \
     apt-get purge -y unzip && apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*

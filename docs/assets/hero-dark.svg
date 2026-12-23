@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="240" viewBox="0 0 1280 240" role="img" aria-labelledby="t d">
+<title id="t">Open Quantum Secure</title>
+<desc id="d">Cryptographic inventory and post-quantum migration planning</desc>
+<rect x=".5" y=".5" width="1279" height="239" rx="6" fill="#0f1115" stroke="#27272a"/>
+<text x="64" y="122" font-family="-apple-system, BlinkMacSystemFont, &#x27;Segoe UI&#x27;, Helvetica, Arial, &#x27;Noto Sans&#x27;, &#x27;DejaVu Sans&#x27;, sans-serif" font-size="52" font-weight="600" fill="#e4e4e7">Open Quantum Secure</text>
+<text x="66" y="170" font-family="-apple-system, BlinkMacSystemFont, &#x27;Segoe UI&#x27;, Helvetica, Arial, &#x27;Noto Sans&#x27;, &#x27;DejaVu Sans&#x27;, sans-serif" font-size="24" fill="#a1a1aa">Cryptographic inventory and post-quantum migration planning</text>
+</svg>

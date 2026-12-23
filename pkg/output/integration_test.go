@@ -172,15 +172,16 @@ func TestIntegration_BuildResult_QRSIsCalculated(t *testing.T) {
 		t.Fatal("QRS must not be nil for non-empty findings")
 	}
 
-	// The fixture has 2 vulnerable (one corroborated), 1 weakened, 1 deprecated, 1 safe.
-	// Expected math:
-	//   RSA-2048 uncorr: -2.0 * 1.0 = -2.0
-	//   RSA-2048 corr:   -2.0 * 1.5 = -3.0
-	//   SHA-1 deprecated: -1.5 * 1.0 = -1.5
-	//   AES-128-CBC weakened: -0.5 * 1.0 = -0.5
-	//   ML-KEM-768 safe: +0.5
-	//   Total delta = -2.0 - 3.0 - 1.5 - 0.5 + 0.5 = -6.5 → raw 93.5
-	//   math.Round(93.5) = 94 (Go rounds half away from zero) → Grade A
+	// The fixture has 7 findings in 7 files, so 7 exposure units: 2 vulnerable
+	// (one corroborated), 1 weakened, 1 deprecated, 1 safe, 1 resistant, 1 unknown.
+	// Expected math (quantum.CalculateQRS):
+	//   RSA-2048 uncorr:      2.0
+	//   RSA-2048 corr:        2.0 (corroboration does not change the penalty:
+	//                         the score must not depend on which engines are installed)
+	//   SHA-1 deprecated:     1.5
+	//   AES-128-CBC weakened: 0.5
+	//   P = 6.0, N = 7 → 100·exp(−0.125·6/√7) = 75.3
+	//   PQC bonus: 5 · 1/7 = 0.7 → 76.0 → 76 → Grade B
 	if result.QRS.Score < 0 || result.QRS.Score > 100 {
 		t.Errorf("QRS.Score = %d out of [0,100]", result.QRS.Score)
 	}
@@ -192,12 +193,12 @@ func TestIntegration_BuildResult_QRSIsCalculated(t *testing.T) {
 		t.Errorf("QRS.Grade = %q is not a recognised grade", result.QRS.Grade)
 	}
 
-	// With our fixture the grade must be A (score 94; 93.5 rounds up)
-	if result.QRS.Score != 94 {
-		t.Errorf("QRS.Score = %d, want 94 for fixture findings", result.QRS.Score)
+	// With our fixture the grade must be B (score 76)
+	if result.QRS.Score != 76 {
+		t.Errorf("QRS.Score = %d, want 76 for fixture findings", result.QRS.Score)
 	}
-	if result.QRS.Grade != "A" {
-		t.Errorf("QRS.Grade = %q, want A", result.QRS.Grade)
+	if result.QRS.Grade != "B" {
+		t.Errorf("QRS.Grade = %q, want B", result.QRS.Grade)
 	}
 }
 
@@ -284,14 +285,16 @@ func TestIntegration_AllFormats_Table(t *testing.T) {
 	result := BuildResult("1.0.0", "/repo", []string{"cipherscope", "cryptoscan"}, ff)
 
 	var buf bytes.Buffer
-	if err := WriteTable(&buf, result); err != nil {
+	// --all: the fixture's quantum-safe and quantum-resistant rows are
+	// hidden behind a count by default.
+	if err := WriteTableWithOptions(&buf, result, TableOptions{ShowAll: true}); err != nil {
 		t.Fatalf("WriteTable: %v", err)
 	}
 
 	out := buf.String()
 
 	// Header columns
-	for _, col := range []string{"TYPE", "IDENTIFIER", "FILE", "LINE"} {
+	for _, col := range []string{"SEV", "ALGORITHM", "LOCATION", "DETAILS"} {
 		if !strings.Contains(out, col) {
 			t.Errorf("table missing column header %q", col)
 		}
@@ -356,7 +359,7 @@ func TestIntegration_AllFormats_SARIF(t *testing.T) {
 	result := BuildResult("1.0.0", "/repo", []string{"cipherscope", "cryptoscan"}, ff)
 
 	var buf bytes.Buffer
-	if err := WriteSARIF(&buf, result); err != nil {
+	if err := WriteSARIFWithOptions(&buf, result, SARIFOptions{IncludeSafe: true}); err != nil {
 		t.Fatalf("WriteSARIF: %v", err)
 	}
 
@@ -392,9 +395,10 @@ func TestIntegration_AllFormats_SARIF(t *testing.T) {
 		t.Errorf("driver.version = %q, want 1.0.0", run.Tool.Driver.Version)
 	}
 
-	// Unique rules: RSA-2048, AES-256-GCM, ML-KEM-768, openssl, SHA-1, AES-128-CBC → 6 distinct keys
-	if len(run.Tool.Driver.Rules) != 6 {
-		t.Errorf("SARIF rules count = %d, want 6 (one per unique algorithm/dep)", len(run.Tool.Driver.Rules))
+	// Rules are keyed by algorithm family: RSA, AES (AES-256-GCM and
+	// AES-128-CBC share it), ML-KEM-768, openssl, SHA-1 → 5 rules.
+	if len(run.Tool.Driver.Rules) != 5 {
+		t.Errorf("SARIF rules count = %d, want 5 (one per algorithm family/dep)", len(run.Tool.Driver.Rules))
 	}
 
 	// Results: one per finding (7 total)
@@ -603,7 +607,7 @@ func TestIntegration_HTML_DataFlowPath(t *testing.T) {
 	out := buf.String()
 
 	// DataFlowPath rendered as collapsible details
-	if !strings.Contains(out, "data flow") {
+	if !strings.Contains(out, "Data flow") {
 		t.Error("HTML missing data flow section")
 	}
 	if !strings.Contains(out, "2 steps") {
@@ -999,7 +1003,7 @@ func TestIntegration_LargeFindingSet(t *testing.T) {
 		t.Error("WriteTable(large): empty output")
 	}
 
-	if err := WriteSARIF(&sarifBuf, result); err != nil {
+	if err := WriteSARIFWithOptions(&sarifBuf, result, SARIFOptions{IncludeSafe: true}); err != nil {
 		t.Errorf("WriteSARIF(large): %v", err)
 	}
 	if !json.Valid(sarifBuf.Bytes()) {
@@ -1195,11 +1199,12 @@ func TestIntegration_UnicodePaths_AllFormats(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &typed); err != nil {
 		t.Fatalf("WriteJSON(unicode) unmarshal: %v", err)
 	}
+	// JSON finding paths are relative to the scan target ("/repo").
 	unicodePaths := map[string]bool{
-		"/repo/암호화/crypto.go": false,
-		"/repo/暗号/tls.go":     false,
-		"/repo/src-🔐/auth.go":  false,
-		"/repo/تشفير/hash.go":   false,
+		"암호화/crypto.go": false,
+		"暗号/tls.go":     false,
+		"src-🔐/auth.go":  false,
+		"تشفير/hash.go":   false,
 	}
 	for _, f := range typed.Findings {
 		if _, ok := unicodePaths[f.Location.File]; ok {
@@ -1223,7 +1228,7 @@ func TestIntegration_UnicodePaths_AllFormats(t *testing.T) {
 
 	// SARIF: must be valid JSON with 4 results
 	var sarifBuf bytes.Buffer
-	if err := WriteSARIF(&sarifBuf, result); err != nil {
+	if err := WriteSARIFWithOptions(&sarifBuf, result, SARIFOptions{IncludeSafe: true}); err != nil {
 		t.Fatalf("WriteSARIF(unicode): %v", err)
 	}
 	if !json.Valid(sarifBuf.Bytes()) {
@@ -1420,8 +1425,8 @@ func TestIntegration_MigrationAcrossFormats(t *testing.T) {
 		t.Error("HTML: missing target algorithm ML-KEM-768")
 	}
 	// Collapsible snippet block
-	if !strings.Contains(htmlOut, "<details>") {
-		t.Error("HTML: missing <details> element for migration snippet")
+	if !strings.Contains(htmlOut, `class="snippet"`) {
+		t.Error("HTML: missing snippet block for migration snippet")
 	}
 	// Snippet language in the summary line
 	if !strings.Contains(htmlOut, "go") {

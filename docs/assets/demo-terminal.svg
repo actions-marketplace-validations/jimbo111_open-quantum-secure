@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1131" height="1123" viewBox="0 0 1131 1123" role="img" aria-labelledby="t d" xml:space="preserve">
+<title id="t">oqs-scanner scan output</title>
+<desc id="d">Terminal output of a real run of oqs-scanner scan --path . on the demo fixture: an nginx.conf and a Python file.</desc>
+<style>
+text { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace; fill: #d4d4d8; white-space: pre; }
+.cmd { fill: #fafafa; }
+.r { fill: #f87171; } .g { fill: #4ade80; } .y { fill: #eab308; }
+.bl { fill: #60a5fa; } .dim { fill: #a1a1aa; } .bd { font-weight: 700; }
+.title { font: 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, 'Noto Sans', 'DejaVu Sans', sans-serif; fill: #a1a1aa; }
+</style>
+<rect x=".5" y=".5" width="1130" height="1122" rx="6" fill="#111113" stroke="#27272a"/>
+<line x1="1" y1="28.5" x2="1130" y2="28.5" stroke="#27272a"/>
+<text class="title" x="22" y="19">oqs-scanner, ~/demo-app</text>
+<text x="22" y="53"><tspan class="dim">~/demo-app $</tspan> <tspan class="cmd">oqs-scanner scan --path .</tspan></text>
+<text x="22" y="70">Scanning ~/demo-app with 3 engine(s)...</text>
+<text x="22" y="87">  • astgrep (tier 1/pattern, c, cpp, csharp, go, java, javascript, python, rust, typescript)</text>
+<text x="22" y="104">  • config-scanner (tier 1/pattern, yaml, json, properties, env, toml, xml, ini, hcl)</text>
+<text x="22" y="121">  • keyfile (tier 1/pattern, (artifacts))</text>
+<text x="22" y="138">Note: 6 engine(s) unavailable (cipherscope, cryptoscan, cryptodeps, cdxgen, syft, cbomkit-theia) — run &#x27;oqs-scanner engines doctor&#x27;. Missing coverage:</text>
+<text x="22" y="155"> dependency/SBOM inventory</text>
+<text x="22" y="172">  ✓ keyfile done in 0s (0 raw finding(s))</text>
+<text x="22" y="189">  ✓ config-scanner done in 0s (12 raw finding(s))</text>
+<text x="22" y="206">  ✓ astgrep done in 47ms (3 raw finding(s))</text>
+<text x="22" y="223">Scan completed in 51ms — 15 findings</text>
+<text x="22" y="257">OQS Scanner v0.1.0 — ~/demo-app</text>
+<text x="22" y="274">Engines: astgrep, config-scanner, keyfile</text>
+<text x="22" y="291">15 findings: 9 critical, 1 high, 1 medium, 3 low, 1 info · Quantum Readiness 52/100 (C)</text>
+<text x="22" y="325">Fix first:</text>
+<text x="22" y="342">  1. <tspan class="bd">deploy/nginx.conf:6</tspan>  <tspan class="dim">(5 findings, 4 critical, 2 HNDL immediate)</tspan></text>
+<text x="22" y="359">     ECDHE, RSA, 3DES, SHA-1, AES-128-GCM → ML-KEM-768 (and 4 other targets)</text>
+<text x="22" y="376">  2. <tspan class="bd">deploy/nginx.conf:5</tspan>  <tspan class="dim">(3 findings, 1 critical, 1 HNDL immediate)</tspan></text>
+<text x="22" y="393">     TLSv1.2, TLSv1.1, TLS 1.3 disabled (ssl_protocols) → TLS 1.3</text>
+<text x="22" y="410">  3. <tspan class="bd">deploy/nginx.conf:7</tspan>  <tspan class="dim">(3 findings, 2 critical, 2 HNDL immediate)</tspan></text>
+<text x="22" y="427">     ECDH, X25519, No hybrid key exchange (ssl_ecdh_curve) → ML-KEM-768</text>
+<text x="22" y="444">  4. <tspan class="bd">app/tokens.py:8</tspan>  <tspan class="dim">(1 finding, critical, 1 HNDL immediate)</tspan></text>
+<text x="22" y="461">     RSA-2048 → ML-KEM-768</text>
+<text x="22" y="478">  5. <tspan class="bd">app/tokens.py:16</tspan>  <tspan class="dim">(1 finding, critical)</tspan></text>
+<text x="22" y="495">     MD5 → SHA-256</text>
+<text x="22" y="512">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="22" y="529">SEV      ALGORITHM              LOCATION            DETAILS</text>
+<text x="22" y="546">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="22" y="563"><tspan class="r bd">CRITICAL</tspan> RSA-2048               app/tokens.py:8     pke, 2048-bit → ML-KEM-768 <tspan class="r bd">[QV]</tspan> [HNDL:IMM] [EFFORT:C]</text>
+<text x="22" y="580"><tspan class="r bd">CRITICAL</tspan> ECDHE                  deploy/nginx.conf:6 key-exchange → ML-KEM-768 <tspan class="r bd">[QV]</tspan> [HNDL:IMM] [CFG] [EFFORT:M]</text>
+<text x="22" y="597"><tspan class="r bd">CRITICAL</tspan> RSA                    deploy/nginx.conf:6 asymmetric → ML-DSA-65 <tspan class="r bd">[QV]</tspan> [HNDL:IMM] [CFG] [EFFORT:C]</text>
+<text x="22" y="614"><tspan class="r bd">CRITICAL</tspan> ECDH                   deploy/nginx.conf:7 key-exchange, 256-bit → ML-KEM-768 <tspan class="r bd">[QV]</tspan> [HNDL:IMM] [CFG] [EFFORT:M]</text>
+<text x="22" y="631"><tspan class="r bd">CRITICAL</tspan> X25519                 deploy/nginx.conf:7 key-exchange → ML-KEM-768 <tspan class="r bd">[QV]</tspan> [HNDL:IMM] [CFG] [EFFORT:M]</text>
+<text x="22" y="648"><tspan class="r bd">CRITICAL</tspan> MD5                    app/tokens.py:16    hash → SHA-256 <tspan class="dim">[DEP]</tspan> [EFFORT:S]</text>
+<text x="22" y="665"><tspan class="r bd">CRITICAL</tspan> TLSv1.1                deploy/nginx.conf:5 protocol → TLS 1.3 <tspan class="dim">[DEP]</tspan> [CFG] [EFFORT:S]</text>
+<text x="22" y="682"><tspan class="r bd">CRITICAL</tspan> 3DES                   deploy/nginx.conf:6 symmetric → AES-256-GCM <tspan class="dim">[DEP]</tspan> [CFG] [EFFORT:S]</text>
+<text x="22" y="699"><tspan class="r bd">CRITICAL</tspan> SHA-1                  deploy/nginx.conf:6 hash → SHA-256 <tspan class="dim">[DEP]</tspan> [CFG] [EFFORT:S]</text>
+<text x="22" y="716"><tspan class="r">HIGH    </tspan> ECDSA                  app/tokens.py:12    signature, P-256 → ML-DSA-65 <tspan class="r bd">[QV]</tspan> [HNDL:DEF] [EFFORT:M]</text>
+<text x="22" y="733"><tspan class="y">MEDIUM  </tspan> TLSv1.2                deploy/nginx.conf:5 protocol → TLS 1.3 <tspan class="r bd">[QV]</tspan> [HNDL:IMM] [CFG] [EFFORT:C]</text>
+<text x="22" y="750">LOW      TLS 1.3 disabled (ssl_protocols) deploy/nginx.conf:5 agility setting [CFG]</text>
+<text x="22" y="767">LOW      AES-128-GCM            deploy/nginx.conf:6 symmetric, 128-bit, GCM → AES-256 <tspan class="y">[QW]</tspan> [CFG] [EFFORT:S]</text>
+<text x="22" y="784">LOW      No hybrid key exchange (ssl_ecdh_curve) deploy/nginx.conf:7 agility setting [CFG]</text>
+<text x="22" y="801"><tspan class="dim">1 safe/info finding hidden (--all to show)</tspan></text>
+<text x="22" y="818"><tspan class="dim">Legend: [QV]=quantum-vulnerable  [QW]=quantum-weakened  [DEP]=deprecated  [HNDL:IMM/DEF]=harvest-now-decrypt-later exposure (immediate/deferred)  [CFG</tspan></text>
+<text x="22" y="835"><tspan class="dim">]=config file  [EFFORT:S/M/C]=migration effort (simple/moderate/complex)</tspan></text>
+<text x="22" y="869">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="22" y="886">Total: 15 findings (13 algorithms, 0 dependencies) — 14 shown, 1 hidden</text>
+<text x="22" y="903">Quantum: 7 vulnerable, 1 weakened, 1 safe/resistant, 4 deprecated</text>
+<text x="22" y="920">HNDL Risk: <tspan class="r bd">6</tspan> immediate (key exchange, by 2030), <tspan class="y">1</tspan> deferred (signatures, by 2035)</text>
+<text x="22" y="937">Quantum Readiness Score: <tspan class="y">52/100</tspan> (Grade: <tspan class="y">C</tspan>)</text>
+<text x="22" y="954">Crypto-Agility Score:    <tspan class="y bd">30/100</tspan> (Grade: <tspan class="y bd">D</tspan>)</text>
+<text x="22" y="971">  <tspan class="dim">algorithm indirection 50 · negotiation &amp; hybrid readiness 0 · library pqc readiness n/a · size headroom n/a · inventory coverage 40</tspan></text>
+<text x="22" y="988">Top fixes for crypto-agility:</text>
+<text x="22" y="1005">  1. Enable TLS 1.3 at deploy/nginx.conf:5 (ssl_protocols=TLSv1.1 TLSv1.2): hybrid ML-KEM key exchange exists only in TLS 1.3</text>
+<text x="22" y="1022">  2. Add X25519MLKEM768 as the first entry of ssl_ecdh_curve at deploy/nginx.conf:7, keeping the classical entries as fallback</text>
+<text x="22" y="1039">  3. Replace 1 hardcoded RSA call site in app/tokens.py with an algorithm name read from configuration (or one crypto wrapper), so ML-KEM-768 can be s</text>
+<text x="22" y="1056">witched on without touching every call site</text>
+<text x="22" y="1090"><tspan class="dim">Tip: --explain shows the recommended fix for each finding; --format html writes a detailed report; --compliance us-eo-14412,nsa-pqc-immediate-actions </tspan></text>
+<text x="22" y="1107"><tspan class="dim">checks the EO 14412 dates and the NSA immediate actions.</tspan></text>
+</svg>

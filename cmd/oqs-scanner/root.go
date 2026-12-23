@@ -2,7 +2,11 @@
 
 package main
 
-import "github.com/spf13/cobra"
+import (
+	"strings"
+
+	"github.com/spf13/cobra"
+)
 
 func rootCmd() *cobra.Command {
 	root := &cobra.Command{
@@ -10,10 +14,20 @@ func rootCmd() *cobra.Command {
 		Short:         "Post-Quantum Cryptography scanner — detect crypto usage across codebases",
 		SilenceErrors: true, // we handle errors in main()
 		SilenceUsage:  true, // don't print usage on RunE errors
+		// Setting Version makes Cobra add the --version flag.
+		Version: strings.TrimPrefix(version, "v"),
 	}
+	root.SetVersionTemplate("oqs-scanner v{{.Version}}\n")
+
+	root.PersistentFlags().StringVar(&enginesDirFlag, "engines-dir", "",
+		"Directory holding engine binaries (ast-grep, semgrep, ...) and optional rule packs. "+
+			"Also settable via "+enginesDirEnv+". Must be outside the scanned path; "+
+			"the working directory is never searched implicitly.")
 
 	root.AddCommand(scanCmd())
 	root.AddCommand(diffCmd())
+	root.AddCommand(checkCmd())
+	root.AddCommand(inventoryCmd())
 	root.AddCommand(versionCmd())
 	root.AddCommand(enginesCmd())
 	root.AddCommand(loginCmd())

@@ -42,7 +42,7 @@ var registry = []EngineInfo{
 		Languages:   []string{"c", "cpp", "java", "python", "go", "swift", "php", "objc", "rust", "javascript", "typescript"},
 		BinaryName:  "cipherscope",
 		BuildTool:   "cargo",
-		InstallHint: "oqs-scanner engines install cipherscope",
+		InstallHint: "cargo install --git https://github.com/script3r/cipherscope --tag v0.3.0 --locked",
 	},
 	{
 		Name:        "cryptoscan",
@@ -51,34 +51,34 @@ var registry = []EngineInfo{
 		Languages:   []string{"c", "cpp", "java", "python", "go", "swift", "php", "rust", "javascript", "typescript", "ruby", "csharp", "kotlin", "scala"},
 		BinaryName:  "cryptoscan",
 		BuildTool:   "go",
-		InstallHint: "oqs-scanner engines install cryptoscan",
+		InstallHint: "go install github.com/csnp/cryptoscan/cmd/cryptoscan@v1.5.0\n  # or: download a release from https://github.com/csnp/cryptoscan/releases/tag/v1.5.0 (checksums.txt)",
 	},
 	{
 		Name:        "astgrep",
 		Description: "Structural search for cryptographic patterns",
 		Tier:        1,
-		Languages:   []string{"c", "cpp", "java", "python", "go", "javascript", "typescript", "rust", "ruby", "csharp", "kotlin", "php"},
+		Languages:   []string{"c", "cpp", "csharp", "go", "java", "javascript", "python", "rust", "typescript"},
 		BinaryName:  "ast-grep",
 		BuildTool:   "cargo",
-		InstallHint: "cargo install ast-grep\n  # or: npm install -g @ast-grep/cli",
+		InstallHint: "cargo install ast-grep --locked\n  # or: npm install -g @ast-grep/cli\n  # or: pip install ast-grep-cli\n  # or: brew install ast-grep",
 	},
 	{
 		Name:        "semgrep",
 		Description: "Semgrep-based taint analysis for cryptographic data flow",
 		Tier:        2,
-		Languages:   []string{"java", "python", "go", "javascript", "typescript", "c", "cpp", "ruby", "rust", "php"},
+		Languages:   []string{"go", "java", "javascript", "python", "typescript"},
 		BinaryName:  "semgrep",
 		BuildTool:   "pip",
-		InstallHint: "pip install semgrep\n  # or: pipx install semgrep",
+		InstallHint: "pip install semgrep\n  # or: pipx install semgrep\n  # or: brew install semgrep",
 	},
 	{
 		Name:        "cryptodeps",
 		Description: "Dependency-level cryptographic library detection",
 		Tier:        3,
-		Languages:   []string{"go", "java", "python", "javascript", "rust", "ruby", "dotnet", "php"},
+		Languages:   []string{"go", "java", "python", "javascript", "typescript"},
 		BinaryName:  "cryptodeps",
 		BuildTool:   "go",
-		InstallHint: "oqs-scanner engines install cryptodeps",
+		InstallHint: "go install github.com/csnp/qramm-cryptodeps/cmd/cryptodeps@v1.3.1\n  # or: download a release from https://github.com/csnp/qramm-cryptodeps/releases/tag/v1.3.1 (checksums.txt)\n  # scans use cryptodeps' built-in package database; run `cryptodeps update` to download the full one",
 	},
 	{
 		Name:        "cdxgen",
@@ -96,7 +96,7 @@ var registry = []EngineInfo{
 		Languages:   []string{"go", "java", "python", "javascript", "ruby", "rust", "dotnet", "php", "cpp", "c"},
 		BinaryName:  "syft",
 		BuildTool:   "go",
-		InstallHint: "curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh",
+		InstallHint: "curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh\n  # or: brew install syft",
 	},
 	{
 		Name:        "cbomkit-theia",
@@ -105,13 +105,13 @@ var registry = []EngineInfo{
 		Languages:   []string{"(artifacts)"},
 		BinaryName:  "cbomkit-theia",
 		BuildTool:   "go",
-		InstallHint: "oqs-scanner engines install cbomkit-theia",
+		InstallHint: "go install github.com/cbomkit/cbomkit-theia@v1.1.2   # needs Go 1.26.1 or newer",
 	},
 	{
 		Name:        "binary-scanner",
 		Description: "Binary artifact scanning (JAR, Go binaries, native ELF/PE/Mach-O, Python wheels)",
 		Tier:        4,
-		Languages:   []string{"java", "go", "c", "cpp", "python"},
+		Languages:   []string{"java", "go", "c", "cpp", "python", "csharp"},
 		BinaryName:  "", // embedded — no external binary needed
 		BuildTool:   "embedded",
 		InstallHint: "Built-in (no installation required)",
@@ -203,7 +203,7 @@ func InstallDir() (string, error) {
 
 // CheckEngine checks if a single engine is available and healthy.
 // It searches searchDirs first, then falls back to exec.LookPath.
-// For astgrep, it also checks for "sg" as an alternative binary name.
+// For astgrep, it also accepts an "sg" whose version banner names ast-grep.
 func CheckEngine(info EngineInfo, searchDirs []string) Status {
 	return checkEngineCtx(context.Background(), info, searchDirs)
 }
@@ -223,9 +223,18 @@ func checkEngineCtx(ctx context.Context, info EngineInfo, searchDirs []string) S
 
 	binaryPath := findBinary(info.BinaryName, searchDirs)
 
-	// For astgrep, also try the "sg" alias.
+	// For astgrep, also try the "sg" alias, but only when it says it is
+	// ast-grep: on Debian and Ubuntu "sg" is util-linux's sg(1). This is the
+	// check the engine's own findBinary makes, so list/doctor agree with scan.
 	if binaryPath == "" && info.BinaryName == "ast-grep" {
-		binaryPath = findBinary("sg", searchDirs)
+		if p := findBinary("sg", searchDirs); p != "" {
+			if v := probeVersionCtx(ctx, p); strings.Contains(strings.ToLower(v), "ast-grep") {
+				status.Available = true
+				status.Path = p
+				status.Version = v
+				return status
+			}
+		}
 	}
 
 	if binaryPath == "" {
@@ -328,4 +337,16 @@ func isExecutable(path string) bool {
 // their version to stderr still show a banner under `engines list`.
 func probeVersionCtx(parent context.Context, binaryPath string) string {
 	return engines.ProbeVersionCombined(parent, binaryPath)
+}
+
+// ManualInstallHint returns the commands a user can run to install the engine
+// without `oqs-scanner engines install`, or "" when none are known. Engines
+// whose only registered hint is the installer itself (the first-party engines
+// distributed solely through the manifest) have no manual route.
+func ManualInstallHint(info EngineInfo) string {
+	hint := strings.TrimSpace(info.InstallHint)
+	if hint == "" || info.BinaryName == "" || strings.HasPrefix(hint, "oqs-scanner engines install") {
+		return ""
+	}
+	return hint
 }

@@ -9,7 +9,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
@@ -22,14 +24,14 @@ var embeddedRules embed.FS
 
 // rawMatch mirrors a single entry in ast-grep's JSON array output.
 type rawMatch struct {
-	Text     string         `json:"text"`
-	Range    rawRange       `json:"range"`
-	File     string         `json:"file"`
-	Language string         `json:"language"`
-	RuleID   string         `json:"ruleId"`
-	Message  string         `json:"message"`
-	Severity string         `json:"severity"`
-	MetaVars rawMetaVars    `json:"metaVariables"`
+	Text     string      `json:"text"`
+	Range    rawRange    `json:"range"`
+	File     string      `json:"file"`
+	Language string      `json:"language"`
+	RuleID   string      `json:"ruleId"`
+	Message  string      `json:"message"`
+	Severity string      `json:"severity"`
+	MetaVars rawMetaVars `json:"metaVariables"`
 }
 
 type rawRange struct {
@@ -99,17 +101,129 @@ func (e *Engine) Name() string       { return "astgrep" }
 func (e *Engine) Tier() engines.Tier { return engines.Tier1Pattern }
 func (e *Engine) Available() bool    { return e.binaryPath != "" }
 func (e *Engine) Version() string    { return engines.ProbeVersion(e.binaryPath) }
+
+// SupportedLanguages returns the languages that have at least one embedded
+// rule, read from the rules' own `language:` fields. ast-grep itself parses
+// more languages, but advertising one with no rules would let the scanner
+// report a clean result for code nothing looked at.
 func (e *Engine) SupportedLanguages() []string {
-	return []string{
-		"c", "cpp", "java", "python", "go",
-		"javascript", "typescript", "rust", "ruby", "csharp", "kotlin", "php",
+	return embeddedRuleLanguages()
+}
+
+var (
+	ruleLanguagesOnce sync.Once
+	ruleLanguages     []string
+)
+
+// embeddedRuleLanguages returns the sorted, de-duplicated `language:` values
+// of the embedded rule set.
+func embeddedRuleLanguages() []string {
+	ruleLanguagesOnce.Do(func() {
+		set := map[string]bool{}
+		entries, err := fs.ReadDir(embeddedRules, "rules")
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yml") {
+				continue
+			}
+			data, err := embeddedRules.ReadFile("rules/" + entry.Name())
+			if err != nil {
+				continue
+			}
+			var wrapper struct {
+				Rules []struct {
+					Language string `yaml:"language"`
+				} `yaml:"rules"`
+			}
+			if err := yaml.Unmarshal(data, &wrapper); err != nil {
+				continue
+			}
+			for _, r := range wrapper.Rules {
+				if lang := strings.ToLower(strings.TrimSpace(r.Language)); lang != "" {
+					set[lang] = true
+				}
+			}
+		}
+		for lang := range set {
+			ruleLanguages = append(ruleLanguages, lang)
+		}
+		sort.Strings(ruleLanguages)
+	})
+	return append([]string(nil), ruleLanguages...)
+}
+
+// scanArgs builds the ast-grep command line for one target (the scan root).
+// See scanArgsFor.
+func scanArgs(target, rulesFile string, excludes []string) []string {
+	return scanArgsFor([]string{target}, rulesFile, excludes)
+}
+
+// scanArgsFor builds the ast-grep command line for targets: the scan root,
+// or the individual files of a changed-file scan. Exclude patterns are
+// passed as negated --globs so excluded trees are neither parsed nor
+// reported; blank patterns and ones that are already negations are dropped.
+//
+// ast-grep resolves --globs like .gitignore lines relative to its working
+// directory, not to the scan target, so a bare "vendor/**" excludes nothing
+// when the target is an absolute path (verified against ast-grep 0.38.0).
+// Unanchored patterns therefore get a "**/" prefix, which also gives them the
+// any-depth meaning the orchestrator's own exclude filter applies.
+//
+// --json=compact: the default (pretty) style spends a third of the output
+// on indentation that is parsed and thrown away.
+func scanArgsFor(targets []string, rulesFile string, excludes []string) []string {
+	args := make([]string, 0, len(targets)+4+2*len(excludes))
+	args = append(args, "scan")
+	args = append(args, targets...)
+	args = append(args, "--json=compact")
+	if rulesFile != "" {
+		args = append(args, "--rule", rulesFile)
 	}
+	for _, pattern := range excludes {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" || strings.HasPrefix(pattern, "!") {
+			continue
+		}
+		pattern = filepath.ToSlash(pattern)
+		if !strings.HasPrefix(pattern, "**/") && !strings.HasPrefix(pattern, "/") {
+			pattern = "**/" + pattern
+		}
+		args = append(args, "--globs", "!"+pattern)
+	}
+	return args
+}
+
+// changedTargets returns the files a changed-file scan hands to ast-grep.
+// A file named on the command line bypasses everything ast-grep applies
+// while walking a tree — --globs, hidden-file skipping and .gitignore — so
+// the list is filtered here to what a walk of the scan root would visit,
+// which keeps a changed-file scan identical to a full scan for those files.
+func changedTargets(ctx context.Context, opts engines.ScanOptions) (files []string, restricted bool) {
+	files, restricted = engines.ChangedTargets(opts)
+	if !restricted {
+		return nil, false
+	}
+	visible := files[:0]
+	for _, f := range files {
+		if !engines.HasHiddenComponent(opts.TargetPath, f) {
+			visible = append(visible, f)
+		}
+	}
+	return engines.DropGitIgnored(ctx, opts.TargetPath, visible, true), true
 }
 
 // Scan runs ast-grep and normalizes its JSON output into UnifiedFindings.
+// With opts.ChangedFiles set, only those files are scanned.
 func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings.UnifiedFinding, error) {
 	if !e.Available() {
 		return nil, fmt.Errorf("ast-grep binary not found")
+	}
+
+	files, restricted := changedTargets(ctx, opts)
+	if restricted && len(files) == 0 {
+		return nil, nil
 	}
 
 	rulesFile, tmpCleanup, ruleMetaByID, err := e.resolveRulesFile()
@@ -120,12 +234,30 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 		defer tmpCleanup()
 	}
 
-	args := []string{"scan", opts.TargetPath, "--json"}
-	if rulesFile != "" {
-		args = append(args, "--rule", rulesFile)
+	if !restricted {
+		// Run inside the scan root: ast-grep matches --globs against paths
+		// relative to its working directory, so from anywhere else an
+		// exclude such as "build/**" also matches a directory ABOVE the
+		// root (a checkout under /home/ci/build/ lost every finding).
+		return e.run(ctx, engines.ScanRootDir(opts.TargetPath), scanArgs(opts.TargetPath, rulesFile, opts.ExcludePatterns), ruleMetaByID)
 	}
+	// Explicit files are already filtered against the exclude patterns, and
+	// ast-grep does not apply --globs to them.
+	var result []findings.UnifiedFinding
+	for _, batch := range engines.BatchFileArgs(files) {
+		ff, err := e.run(ctx, "", scanArgsFor(batch, rulesFile, nil), ruleMetaByID)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, ff...)
+	}
+	return result, nil
+}
 
-	out, stderrMsg, err := engines.RunSubprocess(ctx, e.binaryPath, args...)
+// run executes one ast-grep invocation in dir ("" = the scanner's own
+// working directory) and normalizes its matches.
+func (e *Engine) run(ctx context.Context, dir string, args []string, ruleMetaByID map[string]ruleMeta) ([]findings.UnifiedFinding, error) {
+	out, stderrMsg, err := engines.RunSubprocessDir(ctx, dir, e.binaryPath, args...)
 	if err != nil {
 		// Propagate context cancellation before attempting to parse partial output.
 		if ctx.Err() != nil {
@@ -174,20 +306,90 @@ func (e *Engine) Scan(ctx context.Context, opts engines.ScanOptions) ([]findings
 // path; nil-safe at the call site). The third is the ruleID -> metadata map
 // harvested from the flattened docs; ast-grep's JSON output does not echo rule
 // metadata per match, so it must be recorded here at rule-load time.
+//
+// An external rules dir (an `astgrep-rules` directory in an --engines-dir)
+// is a rule pack that ADDS to the embedded rules: both sets are loaded, and
+// an external rule whose id equals an embedded rule's id replaces that rule
+// (and its metadata). A custom pack used to replace the whole built-in set,
+// so adding one in-house rule silently switched off every built-in one.
 func (e *Engine) resolveRulesFile() (string, func(), map[string]ruleMeta, error) {
-	if e.rulesDir != "" {
-		return concatExternalRules(e.rulesDir)
+	docs, err := loadEmbeddedRuleDocs()
+	if err != nil {
+		return "", nil, nil, err
 	}
-	return concatEmbeddedRules()
+	if e.rulesDir != "" {
+		external, err := loadExternalRuleDocs(e.rulesDir)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		docs = mergeRuleDocs(docs, external)
+	}
+	path, cleanup, err := writeRulesTempFile(docs)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return path, cleanup, ruleMetaFromDocs(docs), nil
+}
+
+// mergeRuleDocs returns base with overlay applied: an overlay rule whose id
+// matches a base rule takes that rule's place, every other overlay rule is
+// appended in order. A later overlay rule with a repeated id wins. Docs
+// without a readable id are appended as they are (ast-grep reports them).
+func mergeRuleDocs(base, overlay [][]byte) [][]byte {
+	merged := make([][]byte, 0, len(base)+len(overlay))
+	index := make(map[string]int, len(base)+len(overlay))
+	add := func(doc []byte, replace bool) {
+		id := ruleDocID(doc)
+		if i, seen := index[id]; id != "" && seen && replace {
+			merged[i] = doc
+			return
+		}
+		if id != "" {
+			index[id] = len(merged)
+		}
+		merged = append(merged, doc)
+	}
+	for _, doc := range base {
+		add(doc, false)
+	}
+	for _, doc := range overlay {
+		add(doc, true)
+	}
+	return merged
+}
+
+// ruleDocID returns the `id` of a flattened rule doc, or "" when it cannot
+// be read.
+func ruleDocID(doc []byte) string {
+	var h struct {
+		ID string `yaml:"id"`
+	}
+	if err := yaml.Unmarshal(doc, &h); err != nil {
+		return ""
+	}
+	return h.ID
 }
 
 // concatEmbeddedRules parses each embedded `rules:`-array YAML, flattens its
 // rules into individual docs, joins them with `---` separators, and writes the
 // result to a single temp file.
 func concatEmbeddedRules() (string, func(), map[string]ruleMeta, error) {
+	docs, err := loadEmbeddedRuleDocs()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	path, cleanup, err := writeRulesTempFile(docs)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return path, cleanup, ruleMetaFromDocs(docs), nil
+}
+
+// loadEmbeddedRuleDocs returns the embedded rules, one YAML doc per rule.
+func loadEmbeddedRuleDocs() ([][]byte, error) {
 	entries, err := fs.ReadDir(embeddedRules, "rules")
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("read embedded rules: %w", err)
+		return nil, fmt.Errorf("read embedded rules: %w", err)
 	}
 
 	var docs [][]byte
@@ -197,28 +399,23 @@ func concatEmbeddedRules() (string, func(), map[string]ruleMeta, error) {
 		}
 		data, err := embeddedRules.ReadFile("rules/" + entry.Name())
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("read embedded rule %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("read embedded rule %s: %w", entry.Name(), err)
 		}
 		flat, err := flattenRulesArray(data)
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("flatten %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("flatten %s: %w", entry.Name(), err)
 		}
 		docs = append(docs, flat...)
 	}
-	path, cleanup, err := writeRulesTempFile(docs)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	return path, cleanup, ruleMetaFromDocs(docs), nil
+	return docs, nil
 }
 
-// concatExternalRules reads every .yml file in dir and joins them as multi-doc
-// YAML. Files using the wrapper `rules:` format are flattened; bare single-rule
-// files are passed through unchanged.
-func concatExternalRules(dir string) (string, func(), map[string]ruleMeta, error) {
+// loadExternalRuleDocs returns the rules of every .yml file in dir, one YAML
+// doc per rule.
+func loadExternalRuleDocs(dir string) ([][]byte, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("read external rules dir: %w", err)
+		return nil, fmt.Errorf("read external rules dir: %w", err)
 	}
 
 	var docs [][]byte
@@ -228,19 +425,15 @@ func concatExternalRules(dir string) (string, func(), map[string]ruleMeta, error
 		}
 		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("read external rule %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("read external rule %s: %w", entry.Name(), err)
 		}
 		flat, err := flattenRulesArray(data)
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("flatten %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("flatten %s: %w", entry.Name(), err)
 		}
 		docs = append(docs, flat...)
 	}
-	path, cleanup, err := writeRulesTempFile(docs)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	return path, cleanup, ruleMetaFromDocs(docs), nil
+	return docs, nil
 }
 
 // ruleMetaFromDocs harvests `id` + `metadata.{algorithm,primitive}` from each
@@ -305,7 +498,16 @@ func writeRulesTempFile(docs [][]byte) (string, func(), error) {
 	}
 	cleanup := func() { os.Remove(tmp.Name()) }
 
-	multidoc := bytes.Join(docs, []byte("---\n"))
+	// A hand-written external rule file may lack a trailing newline; the
+	// separator must start its own line.
+	terminated := make([][]byte, len(docs))
+	for i, doc := range docs {
+		if len(doc) > 0 && doc[len(doc)-1] != '\n' {
+			doc = append(append(make([]byte, 0, len(doc)+1), doc...), '\n')
+		}
+		terminated[i] = doc
+	}
+	multidoc := bytes.Join(terminated, []byte("---\n"))
 	if _, err := tmp.Write(multidoc); err != nil {
 		tmp.Close()
 		cleanup()
@@ -339,14 +541,82 @@ func normalize(m rawMatch, meta map[string]ruleMeta) findings.UnifiedFinding {
 	if algName != "" {
 		uf.Algorithm = &findings.Algorithm{
 			Name:      algName,
-			Primitive: extractPrimitive(m.RuleID, meta),
+			Primitive: primitiveFor(m, algName, meta),
 			KeySize:   keySize,
 			Mode:      mode,
 			Curve:     extractCurve(m),
 		}
 	}
 
+	// A hashlib call that passes usedforsecurity=False (captured by the
+	// rule as $NONSEC) declares the digest is not a security control.
+	if mv, ok := m.MetaVars[nonSecurityMetaVar]; ok && strings.TrimSpace(mv.Text) == "False" {
+		uf.NonSecurityUse = true
+	}
+
+	// Crypto-agility: say where the algorithm at this call site comes from.
+	var runtimeValue string
+	uf.AlgorithmSource, runtimeValue = algorithmSource(m, algName)
+	if PinnedProtocolRules[m.RuleID] {
+		uf.AlgorithmSource = findings.AlgSourceHardcoded
+		uf.Severity = findings.SevLow
+		uf.Recommendation = "The TLS version is capped below TLS 1.3 in code. Hybrid ML-KEM key exchange (X25519MLKEM768) exists only in TLS 1.3, " +
+			"so this connection cannot become quantum-safe by upgrading the library or changing configuration. Remove the cap or take the maximum version from configuration."
+	}
+	if uf.AlgorithmSource == findings.AlgSourceVariable {
+		uf.Recommendation = "The algorithm is chosen at runtime from `" + runtimeValue + "`, not fixed at this call site, " +
+			"so it could not be classified statically. This is the crypto-agile pattern when the value comes from configuration: " +
+			"check where it is set, and make sure a post-quantum algorithm name can be supplied there without a code change."
+	}
+
 	return uf
+}
+
+// nonSecurityMetaVar is the metavariable a rule binds to the literal that
+// declares a non-security use (Python hashlib's usedforsecurity=False).
+const nonSecurityMetaVar = "NONSEC"
+
+// PinnedProtocolRules are the rules that report a TLS version capped below
+// 1.3 in code. Their findings carry no algorithm: they are crypto-agility
+// observations (the cap blocks any post-quantum key exchange), identified by
+// rule ID in RawIdentifier.
+var PinnedProtocolRules = map[string]bool{
+	findings.RuleGoTLSMaxVersion:          true,
+	findings.RuleJavaSSLContextMaxVersion: true,
+}
+
+// algorithmSource classifies where the algorithm of a match comes from:
+//
+//   - hardcoded: the match resolved to an algorithm — a string literal or
+//     constant captured at the call site, or an algorithm-specific API
+//     (rsa.GenerateKey) whose rule names the algorithm;
+//   - variable: a value-generic rule (Cipher.getInstance($ALGO)) captured an
+//     argument that is not a literal and names no known algorithm, i.e. a
+//     variable or expression evaluated at runtime. The captured text is
+//     returned for the finding's note;
+//   - unknown: no algorithm and no algorithm argument (the algorithm is
+//     fixed elsewhere, e.g. by the EVP_PKEY_CTX passed to EVP_PKEY_keygen).
+func algorithmSource(m rawMatch, algName string) (source, runtimeValue string) {
+	if algName != "" {
+		return findings.AlgSourceHardcoded, ""
+	}
+	for _, key := range []string{"ALGO", "CIPHER", "TYPE", "METHOD"} {
+		mv, ok := m.MetaVars[key]
+		if !ok {
+			continue
+		}
+		text := strings.TrimSpace(mv.Text)
+		if text == "" || isQuotedLiteral(text) {
+			continue
+		}
+		// One line, bounded: the capture can be an arbitrary expression.
+		text = strings.Join(strings.Fields(text), " ")
+		if len(text) > 60 {
+			text = text[:57] + "..."
+		}
+		return findings.AlgSourceVariable, strings.ReplaceAll(text, "`", "'")
+	}
+	return findings.AlgSourceUnknown, ""
 }
 
 // extractAlgorithm derives a canonical algorithm name from the match. Thin

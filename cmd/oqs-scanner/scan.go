@@ -32,9 +32,13 @@ func scanCmd() *cobra.Command {
 		maxFileMB         int
 		engineNames       []string
 		failOn            string
+		minAgility        int
 		outputFile        string
 		excludePatterns   []string
 		noConfig          bool
+		policyFile        string
+		quick             bool
+		requireSourceEng  bool
 		uploadFlag        bool
 		apiKeyFlag        string
 		impactGraph       bool
@@ -68,27 +72,56 @@ func scanCmd() *cobra.Command {
 		sshTargets        []string
 		sshStrict         bool
 		skipTLS12Fallback bool
+		skipDualCertProbe bool
 		zeekSSLPath       string
 		zeekX509Path      string
 		suricataEvePath   string
+		ci                ciFlagVars
 	)
 
 	cmd := &cobra.Command{
-		Use:   "scan",
+		Use:   "scan [path]",
 		Short: "Scan a directory for cryptographic usage",
 		Long: `Scan a directory for cryptographic usage and assess quantum readiness.
 
-Example with data lifetime adjustment for healthcare:
-  oqs-scanner scan --path . --data-lifetime-years 30`,
+The directory defaults to the current one; give it as an argument or --path.
+
+Examples:
+  oqs-scanner scan                        # scan the current directory
+  oqs-scanner scan ./services/api         # scan a specific directory
+  oqs-scanner scan --quick                # fast pass: pattern/AST engines only
+  oqs-scanner scan --require-source-engine --fail-on high   # CI gate
+  oqs-scanner scan --path . --data-lifetime-years 30        # healthcare data
+  oqs-scanner scan --format sarif --output oqs.sarif --output-format json=oqs.json
+                                          # one scan, several reports
+  oqs-scanner scan --baseline main.json --fail-on high      # fail on new findings only
+  oqs-scanner scan --no-config --policy org-policy.yaml     # enforce a central policy file
+
+--quick runs only the Tier 1 pattern/AST engines (ast-grep, cipherscope,
+cryptoscan, config and key-file scanners) and skips taint analysis, SBOM
+engines, binary scanning and the impact graph. Use it for a first look or a
+pre-commit hook; run a full scan before relying on the result.
+
+Source code is only analyzed when a source engine (ast-grep, semgrep,
+cipherscope or cryptoscan) is installed. Without one the scan warns loudly;
+--require-source-engine turns that warning into exit code 2.`,
+		Args:    cobra.MaximumNArgs(1),
+		PreRunE: preflightScanFlags,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if targetPath == "" {
-				return fmt.Errorf("--path is required")
+			progress := progressWriter(cmd)
+			var pathErr error
+			targetPath, pathErr = resolveTargetPath(cmd, targetPath, args)
+			if pathErr != nil {
+				return pathErr
 			}
 			if err := validateLifetimeAndProbeFlags(cmd, dataLifetimeYears, tlsDetectPref, tlsEnumGroups, tlsDeepProbe); err != nil {
 				return err
 			}
 			if err := validateImpactMaxHops(impactMaxHops); err != nil {
 				return err
+			}
+			if quick && cmd.Flags().Changed("scan-type") && scanType != "source" {
+				return fmt.Errorf("--quick runs only the Tier 1 source/config engines and cannot be combined with --scan-type %s", scanType)
 			}
 
 			absPath, err := filepath.Abs(targetPath)
@@ -113,16 +146,46 @@ Example with data lifetime adjustment for healthcare:
 				}
 			}
 
+			// --policy replaces the repository's policy with a centrally
+			// supplied one, and applies with --no-config too.
+			if err := applyPolicyFile(&cfg, policyFile); err != nil {
+				return err
+			}
+
 			// Apply config file as defaults; CLI flags override when explicitly set.
 			applyCommonConfigFallbacks(cmd, cfg, &format, &timeout, &maxFileMB, &engineNames, &excludePatterns, &failOn)
+			if cmd.Flags().Changed("min-agility") {
+				if minAgility < 0 || minAgility > 100 {
+					return fmt.Errorf("--min-agility must be in [0, 100] (got %d)", minAgility)
+				}
+				cfg.Policy.MinAgility = minAgility
+			}
 			if err := validateFailOn(failOn); err != nil {
 				return err
 			}
+			if err := validateTimeout(timeout); err != nil {
+				return err
+			}
+			warnDisplayFlagsIgnored(cmd, os.Stderr, format)
 			complianceFlags = expandComplianceAll(complianceFlags)
 			if err := validateComplianceFlags(complianceFlags); err != nil {
 				return err
 			}
 			if err := validateCIMode(ciMode); err != nil {
+				return err
+			}
+			if _, ok := output.LookupWriter(format); !ok {
+				return fmt.Errorf("unknown format: %s (supported: %v)", format, output.SupportedFormats())
+			}
+			extraOutputs, err := parseExtraOutputs(ci.extraOutputs)
+			if err != nil {
+				return err
+			}
+			if err := checkOutputCollision(outputFile, extraOutputs); err != nil {
+				return err
+			}
+			scanBaseline, err := loadBaseline(ci.baselinePath)
+			if err != nil {
 				return err
 			}
 
@@ -149,7 +212,7 @@ Example with data lifetime adjustment for healthcare:
 
 			// Cache platform availability and project info once for the entire command.
 			platformAvailable := isPlatformAvailable(cfg)
-			projInfo, _ := gitutil.InferProject(context.Background(), absPath)
+			projInfo, _ := gitutil.InferProject(cmdContext(cmd), absPath)
 
 			// --remote-cache requires --incremental. Auto-enable with a warning.
 			if remoteCache && !incremental {
@@ -195,7 +258,7 @@ Example with data lifetime adjustment for healthcare:
 			if cmd.Flags().Changed("data-lifetime-years") || sector != "" {
 				surplus := quantum.ComputeHNDLSurplus(hndlShelfLife, 0, 0)
 				level := quantum.HNDLLevelFromSurplus(surplus)
-				fmt.Fprintf(os.Stderr, "HNDL sensitivity: %d years (Mosca surplus: %+d, level: %s)\n",
+				fmt.Fprintf(progress, "HNDL sensitivity: %d years (Mosca surplus: %+d, level: %s)\n",
 					hndlShelfLife, surplus, level)
 			}
 
@@ -203,7 +266,10 @@ Example with data lifetime adjustment for healthcare:
 				return err
 			}
 
-			orch := buildOrchestrator()
+			orch, err := buildOrchestratorWithProgress(absPath, progress)
+			if err != nil {
+				return err
+			}
 
 			// Reject typos in --engine BEFORE the orchestrator filter
 			// silently reduces the engine set to 0 (which would then
@@ -213,7 +279,7 @@ Example with data lifetime adjustment for healthcare:
 				return err
 			}
 
-			ctx := context.Background()
+			ctx := cmdContext(cmd)
 			if timeout > 0 {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
@@ -225,9 +291,14 @@ Example with data lifetime adjustment for healthcare:
 				tlsTimeout = 10
 			}
 
+			// --quick: Tier 1 engines only, no impact graph. The orchestrator
+			// has always supported ModeQuick; it just was not reachable.
+			var scanMode engines.ScanMode
+			scanMode, impactGraph = scanModeFor(quick, impactGraph)
+
 			opts := engines.ScanOptions{
 				TargetPath:             absPath,
-				Mode:                   engines.ModeFull,
+				Mode:                   scanMode,
 				Timeout:                timeout,
 				MaxFileMB:              maxFileMB,
 				EngineNames:            engineNames,
@@ -251,6 +322,7 @@ Example with data lifetime adjustment for healthcare:
 				DetectServerPreference: tlsDetectPref,
 				MaxProbesPerTarget:     tlsMaxProbes,
 				SkipTLS12Fallback:      skipTLS12Fallback,
+				SkipDualCertProbe:      skipDualCertProbe,
 				Verbose:                verbose,
 				NoNetwork:              noNetwork,
 				CTLookupTargets:        ctLookupTargets,
@@ -260,26 +332,44 @@ Example with data lifetime adjustment for healthcare:
 				ZeekSSLPath:            zeekSSLPath,
 				ZeekX509Path:           zeekX509Path,
 				SuricataEvePath:        suricataEvePath,
+				SkipFiles:              append(reportSkipFiles(outputFile, extraOutputs, ci.baselinePath), policySkipFiles(policyFile)...),
 			}
+			// --no-config means "do not trust repo-supplied scanner settings";
+			// that covers a checked-in .oqs-ignore as much as .oqs-scanner.yaml.
+			applyNoConfigSuppressionPolicy(&opts, noConfig)
 
 			if incremental && noCache {
 				fmt.Fprintf(os.Stderr, "WARNING: --no-cache overrides --incremental, performing full scan.\n")
 			} else if incremental {
-				fmt.Fprintf(os.Stderr, "Incremental mode enabled — unchanged files reuse cached findings.\n")
+				fmt.Fprintf(progress, "Incremental mode enabled — unchanged files reuse cached findings.\n")
 			}
+
+			applyScopeFlags(&opts)
 
 			// Show which engines will actually be used (mirrors Scan's filtering)
 			selected := orch.EffectiveEngines(opts)
 			if len(selected) == 0 {
 				return fmt.Errorf("no scanner engines found — run 'oqs-scanner engines install --all' or ensure binaries are in PATH")
 			}
-			warnIfNoSourceEngine(selected)
-
-			fmt.Fprintf(os.Stderr, "Scanning %s with %d engine(s)...\n", absPath, len(selected))
-			for _, e := range selected {
-				fmt.Fprintf(os.Stderr, "  • %s (tier %s, %s)\n", e.Name(), e.Tier(), strings.Join(e.SupportedLanguages(), ", "))
+			// An explicit --engine list or a binary-only scan is a deliberate
+			// choice not to read source; everything else must say so loudly.
+			sourceNotAnalyzed := false
+			if len(engineNames) == 0 && scanType != "binary" {
+				sourceNotAnalyzed = warnIfNoSourceEngine(os.Stderr, selected, absPath, nil)
 			}
-			printUnavailableEnginesNote(os.Stderr, orch.Engines())
+			if sourceNotAnalyzed && requireSourceEng {
+				return errNoSourceEngine
+			}
+
+			modeLabel := ""
+			if quick {
+				modeLabel = " (quick mode: Tier 1 engines only, no impact graph)"
+			}
+			fmt.Fprintf(progress, "Scanning %s with %d engine(s)%s...\n", absPath, len(selected), modeLabel)
+			for _, e := range selected {
+				fmt.Fprintf(progress, "  • %s (tier %s, %s)\n", e.Name(), tierLabel(e.Tier()), strings.Join(e.SupportedLanguages(), ", "))
+			}
+			printUnavailableEnginesNote(progress, orch.Engines())
 
 			// Remote cache pre-scan: download cache if authenticated and enabled.
 			var (
@@ -308,33 +398,62 @@ Example with data lifetime adjustment for healthcare:
 			}
 
 			scanStart := time.Now()
-			results, impactResult, err := orch.ScanWithImpact(ctx, opts)
+			results, impactResult, scanMetrics, err := orch.ScanWithMetrics(ctx, opts)
 			scanDuration := time.Since(scanStart)
 			if err != nil {
-				return fmt.Errorf("scan failed: %w", err)
+				return scanFailure(err, timeout)
 			}
 			var usedEngineNames []string
 			for _, e := range selected {
 				usedEngineNames = append(usedEngineNames, e.Name())
 			}
 
-			fmt.Fprintf(os.Stderr, "Scan completed in %s — %d findings\n", scanDuration.Round(time.Millisecond), len(results))
+			fmt.Fprintf(progress, "Scan completed in %s — %d findings\n", scanDuration.Round(time.Millisecond), len(results))
+			if verbose {
+				printVerboseMetrics(os.Stderr, scanMetrics, results)
+			}
+			if sourceNotAnalyzed {
+				fmt.Fprintf(os.Stderr, "NOTE: source code was NOT analyzed — no source engine available (install ast-grep/semgrep; see 'oqs-scanner engines doctor').\n")
+			}
 
 			// Data lifetime: log and compute multiplier before building the result.
 			lifetimeMult := quantum.DataLifetimeMultiplier(dataLifetimeYears)
 			if dataLifetimeYears > 0 {
-				fmt.Fprintf(os.Stderr, "Data lifetime: %d years (QRS multiplier: %.2f)\n", dataLifetimeYears, lifetimeMult)
+				fmt.Fprintf(progress, "Data lifetime: %d years (QRS multiplier: %.2f)\n", dataLifetimeYears, lifetimeMult)
 			}
 
 			scanResult := output.BuildResult(version, absPath, usedEngineNames, results,
-				output.WithDuration(scanDuration),
-				output.WithImpactResult(impactResult),
-				output.WithLifetimeMultiplier(lifetimeMult),
+				append(identityOptions(cmd, absPath, scanBaseline, failOn),
+					output.WithDuration(scanDuration),
+					output.WithImpactResult(impactResult),
+					output.WithLifetimeMultiplier(lifetimeMult),
+				)...,
 			)
 
-			if err := writeOutput(cmd, format, outputFile, scanResult, signCBOM); err != nil {
+			markPartialQRS(&scanResult, sourceNotAnalyzed)
+			configureTableWriter(cmd, absPath, len(complianceFlags) > 0, scanMetrics)
+
+			// Evaluate policy and compliance before writing, so the reports
+			// record the verdicts that gate this run. With --baseline only
+			// the new findings are evaluated. Printing and the exit code
+			// follow once the reports are written.
+			gated, gatedResult := gatedView(results, scanResult)
+			gates := computeGates(ciMode, cfg, failOn, complianceFlags, results, gated, gatedResult)
+			gates.attach(&scanResult)
+
+			if sourceNotAnalyzed && len(results) == 0 && format == "table" {
+				// "No findings detected" would be a false all-clear here.
+				if err := writeNoSourceEngineSummary(outputFile, absPath, usedEngineNames); err != nil {
+					return err
+				}
+			} else if err := writeOutput(cmd, format, outputFile, scanResult, signCBOM); err != nil {
 				return err
 			}
+			if err := writeExtraOutputs(cmd, extraOutputs, scanResult, signCBOM); err != nil {
+				return err
+			}
+			printBaselineSummary(os.Stderr, scanResult)
+			emitGitHubAnnotations(os.Stderr, scanResult, ciMode, format, outputFile)
 
 			// Remote cache post-scan: upload updated cache (non-fatal).
 			if remoteCache && !noCache && rcClient != nil {
@@ -345,6 +464,7 @@ Example with data lifetime adjustment for healthcare:
 			scanStore := newScanStore(cfg, apiKeyFlag)
 			projectName := resolveProjectFromInfo(cfg.Upload.Project, projInfo, absPath)
 			record := buildScanRecordFromInfo(scanResult, projInfo, scanDuration, dataLifetimeYears)
+			record.ScanMode = historyScanMode(quick, incremental && !noCache)
 			if saveErr := scanStore.SaveScan(ctx, projectName, record); saveErr != nil {
 				fmt.Fprintf(os.Stderr, "WARNING: failed to save scan history: %s\n", saveErr)
 			}
@@ -353,7 +473,7 @@ Example with data lifetime adjustment for healthcare:
 			complianceViolationCount := 0
 			for _, fwID := range complianceFlags {
 				if fw, ok := compliance.Get(fwID); ok {
-					complianceViolationCount += len(fw.Evaluate(results))
+					complianceViolationCount += len(compliance.EvaluateScoped(fw, results, complianceInputs(results)))
 				}
 			}
 
@@ -363,7 +483,7 @@ Example with data lifetime adjustment for healthcare:
 					scanResult,
 					projectName,
 					resolveRemoteBranchFromInfo("", cfg.Cache.RemoteBranch, projInfo),
-					"full",
+					historyScanMode(quick, incremental && !noCache),
 					complianceViolationCount,
 					strings.Join(complianceFlags, ","),
 				)
@@ -385,35 +505,29 @@ Example with data lifetime adjustment for healthcare:
 				}
 			}
 
-			// Run both evaluations — compliance violations are always printed
-			// even if policy also fails (both produce exit code 1).
-			switch ciMode {
-			case "silent":
-				// Skip policy and compliance output; findings saved to history only.
-			case "advisory":
-				evaluatePolicyAdvisory(cfg, failOn, results, scanResult)
-				evaluateComplianceAdvisory(complianceFlags, results)
-			default: // "blocking"
-				policyErr := evaluatePolicy(cfg, failOn, results, scanResult)
-				complianceErr := evaluateCompliance(complianceFlags, results)
-				if policyErr != nil {
-					return policyErr
-				}
-				return complianceErr
-			}
-			return nil
+			// Print the verdicts computed above and gate on them. Compliance
+			// violations are always printed, even if the policy also fails
+			// (both produce exit code 1).
+			return gates.report(os.Stderr)
 		},
 	}
 
-	cmd.Flags().StringVar(&targetPath, "path", "", "Directory to scan")
-	cmd.Flags().StringVar(&format, "format", "table", "Output format: json, table, sarif, cbom, html, csv")
+	cmd.Flags().StringVar(&targetPath, "path", ".", "Directory to scan; may also be given as the [path] argument")
+	cmd.Flags().BoolVar(&quick, "quick", false, "Quick mode: run only Tier 1 pattern/AST engines and skip taint, SBOM, binary engines and the impact graph")
+	cmd.Flags().BoolVar(&requireSourceEng, "require-source-engine", false, "Exit 2 when source files are present but no source-code engine (ast-grep, semgrep, cipherscope, cryptoscan) is available")
+	cmd.Flags().StringVar(&format, "format", "table", "Output format: "+output.FormatHelp())
+	addCIFlags(cmd, &ci)
+	addScopeFlags(cmd)
+	addDisplayFlags(cmd)
 	cmd.Flags().IntVar(&timeout, "timeout", 300, "Scan timeout in seconds (0 = no timeout)")
 	cmd.Flags().IntVar(&maxFileMB, "max-file-mb", 50, "Skip files larger than this (MB)")
-	cmd.Flags().StringSliceVar(&engineNames, "engine", nil, "Engines to use (default: all available). Example: --engine cipherscope,cryptoscan")
+	cmd.Flags().StringSliceVar(&engineNames, "engine", nil, "Engines to use (default: all available; semgrep only when named). Example: --engine cipherscope,cryptoscan")
+	cmd.Flags().IntVar(&minAgility, "min-agility", 0, "Exit with code 1 if the crypto-agility score (0-100, see the agility section of the report) is below this value; 0 disables the check")
 	cmd.Flags().StringVar(&failOn, "fail-on", "", "Exit with code 1 if any finding is at or above this severity (critical, high, medium, low)")
-	cmd.Flags().StringVar(&outputFile, "output", "", "Write output to file instead of stdout")
+	cmd.Flags().StringVar(&outputFile, "output", "", "Write output to file instead of stdout (see --output-format for additional reports from the same scan)")
 	cmd.Flags().StringSliceVar(&excludePatterns, "exclude", nil, "Glob patterns to exclude from scan (comma-separated)")
 	cmd.Flags().BoolVar(&noConfig, "no-config", false, "Skip loading .oqs-scanner.yaml config (use in CI to prevent policy bypass)")
+	addPolicyFileFlag(cmd, &policyFile)
 	cmd.Flags().BoolVar(&uploadFlag, "upload", false, "Upload CBOM to OQS platform after scan")
 	cmd.Flags().StringVar(&apiKeyFlag, "api-key", "", "API key for authentication (overrides stored credentials)")
 	cmd.Flags().BoolVar(&impactGraph, "impact-graph", true, "Enable forward impact analysis (Crypto Impact Graph)")
@@ -421,14 +535,14 @@ Example with data lifetime adjustment for healthcare:
 	cmd.Flags().StringVar(&scanType, "scan-type", "source", "Scan type: source (default), binary, or all")
 	cmd.Flags().StringSliceVar(&binaryPaths, "binary-path", nil, "Binary artifact paths to scan (repeatable)")
 	cmd.Flags().BoolVar(&incremental, "incremental", false, "Enable incremental mode: only re-scan changed files using a local cache")
-	cmd.Flags().StringVar(&cachePath, "cache-path", "", "Override the cache file path (default: <path>/.oqs-scanner-cache.json)")
+	cmd.Flags().StringVar(&cachePath, "cache-path", "", cachePathFlagHelp)
 	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Force full scan, ignore and do not update the incremental cache")
 	cmd.Flags().BoolVar(&remoteCache, "remote-cache", false, "Enable remote cache: download before scan and upload after (requires authentication)")
 	cmd.Flags().StringVar(&remoteCacheBranch, "remote-cache-branch", "", "Branch for remote cache key (default: auto-detect from git)")
 	cmd.Flags().StringSliceVar(&complianceFlags, "compliance", nil, "Compliance framework(s) to enforce (comma-separated or repeated flag; e.g. cnsa-2.0,bsi-tr-02102). Supported: "+strings.Join(compliance.SupportedIDs(), ", ")+".")
 	cmd.Flags().StringVar(&ciMode, "ci-mode", "blocking", "CI behavior: blocking (exit 1 on violations), advisory (warn only, exit 0), silent (no policy/compliance output, exit 0)")
 	cmd.Flags().StringVar(&webhookURL, "webhook-url", "", "POST scan results to this HTTPS URL on completion (JSON payload)")
-	cmd.Flags().BoolVar(&signCBOM, "sign-cbom", false, "Sign the CBOM output with an ephemeral Ed25519 key pair (only applies when --format cbom)")
+	cmd.Flags().BoolVar(&signCBOM, "sign-cbom", false, "Wrap the CBOM in an envelope signed with an ephemeral Ed25519 key: integrity checksum only (no provenance); only applies when --format cbom")
 	cmd.Flags().IntVar(&dataLifetimeYears, "data-lifetime-years", 0,
 		`Expected data retention period in years. Used for both QRS penalty adjustment and
 the Mosca HNDL inequality calculation (surplus = shelf_life + migration_lag - time_to_CRQC).
@@ -450,6 +564,7 @@ Overrides --sector when both are provided.`)
 		TLSDetectPref:     &tlsDetectPref,
 		TLSMaxProbes:      &tlsMaxProbes,
 		SkipTLS12Fallback: &skipTLS12Fallback,
+		SkipDualCertProbe: &skipDualCertProbe,
 		Verbose:           &verbose,
 		CTLookupTargets:   &ctLookupTargets,
 		CTLookupFromECH:   &ctLookupFromECH,
@@ -464,7 +579,7 @@ Overrides --sector when both are provided.`)
 	// HNDL Mosca sector preset flag
 	cmd.Flags().StringVar(&sector, "sector", "",
 		`Industry sector preset for Mosca HNDL shelf-life (case-insensitive).
-Presets: medical=30y, finance=7y, state=50y, infra=20y, code=5y, generic=10y.
+Presets: medical=30y, finance=7y, state=50y, gov=25y, infra=20y, telecom=10y, code=5y, generic=10y.
 --data-lifetime-years takes precedence when both are set.`)
 
 	return cmd

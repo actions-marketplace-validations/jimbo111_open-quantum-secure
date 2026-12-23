@@ -26,6 +26,10 @@ type Violation struct {
 	// Message is the human-readable description of the violation.
 	Message string
 
+	// Advisory is the advisory reference of the user-defined rule that
+	// raised the violation (Rule.Advisory); empty for the built-in rules.
+	Advisory string
+
 	// Finding is the individual finding that caused the violation, or nil for
 	// aggregate violations (e.g. minQRS, requirePQC, maxQuantumVulnerable).
 	Finding *findings.UnifiedFinding
@@ -37,6 +41,17 @@ type ScanSummary struct {
 	QuantumVulnerable int
 	QuantumSafe       int
 	QuantumResistant  int
+
+	// Crypto-agility verdict for the minAgility rule. AgilityAssessed is
+	// false when the scan found nothing to assess; the rule then passes.
+	AgilityAssessed bool
+	AgilityScore    int
+	AgilityGrade    string
+
+	// Target is the scanned directory. The path globs of user-defined
+	// rules match a finding's file path relative to it; leave it empty
+	// when finding paths are already relative (a saved report).
+	Target string
 }
 
 // severityRank maps severity strings to numeric levels for comparison.
@@ -73,6 +88,8 @@ func Evaluate(p Policy, ff []findings.UnifiedFinding, qrs *quantum.QRS, summary 
 	// YAML/config without the rule being silently skipped.
 	failOnLevel, hasFailOn := severityRank[findings.Severity(strings.ToLower(p.FailOn))]
 
+	rules := compileRules(p.Rules)
+
 	for i := range ff {
 		f := &ff[i]
 
@@ -85,6 +102,16 @@ func Evaluate(p Policy, ff []findings.UnifiedFinding, qrs *quantum.QRS, summary 
 					Message:  fmt.Sprintf("finding severity %q meets or exceeds fail-on threshold %q", f.Severity, p.FailOn),
 					Finding:  f,
 				})
+			}
+		}
+
+		// --- Rule: rules (user-defined) ---
+		if len(rules) > 0 {
+			rel := relativePath(f.Location.File, summary.Target)
+			for r := range rules {
+				if rules[r].matches(f, rel) {
+					violations = append(violations, rules[r].violation(f))
+				}
 			}
 		}
 
@@ -122,12 +149,15 @@ func Evaluate(p Policy, ff []findings.UnifiedFinding, qrs *quantum.QRS, summary 
 
 	// --- Rule: requirePQC ---
 	if p.RequirePQC {
-		hasPQC := summary.QuantumSafe > 0 || summary.QuantumResistant > 0
-		if !hasPQC {
+		// Only quantum-safe findings (PQC or hybrid PQC algorithms) count.
+		// "Quantum-resistant" is the bucket for symmetric and hash algorithms
+		// (AES-256, SHA-384): practically every codebase has those, so letting
+		// them satisfy the rule made requirePQC pass without any PQC at all.
+		if summary.QuantumSafe == 0 {
 			violations = append(violations, Violation{
 				Rule:     "require-pqc",
 				Severity: "high",
-				Message:  "no quantum-safe or quantum-resistant findings detected; requirePQC policy requires at least one",
+				Message:  "no post-quantum (quantum-safe) algorithm findings detected; requirePQC policy requires at least one PQC or hybrid PQC algorithm (quantum-resistant symmetric/hash algorithms such as AES-256 do not count)",
 				Finding:  nil,
 			})
 		}
@@ -156,6 +186,16 @@ func Evaluate(p Policy, ff []findings.UnifiedFinding, qrs *quantum.QRS, summary 
 				Message:  fmt.Sprintf("Quantum Readiness Score not available but minimum %d required", p.MinQRS),
 				Finding:  nil,
 			})
+		} else if qrs.Partial {
+			// A score over an incomplete inventory (no source code read)
+			// cannot show the threshold is met, however high it is.
+			violations = append(violations, Violation{
+				Rule:     "min-qrs",
+				Severity: "high",
+				Message: fmt.Sprintf("Quantum Readiness Score is partial (%s) and cannot satisfy minimum %d required",
+					qrs.PartialReason, p.MinQRS),
+				Finding: nil,
+			})
 		} else if qrs.Score < p.MinQRS {
 			violations = append(violations, Violation{
 				Rule:     "min-qrs",
@@ -167,6 +207,20 @@ func Evaluate(p Policy, ff []findings.UnifiedFinding, qrs *quantum.QRS, summary 
 				Finding: nil,
 			})
 		}
+	}
+
+	// --- Rule: minAgility ---
+	// An unassessed report (nothing to migrate was found) passes.
+	if p.MinAgility > 0 && summary.AgilityAssessed && summary.AgilityScore < p.MinAgility {
+		violations = append(violations, Violation{
+			Rule:     "min-agility",
+			Severity: "high",
+			Message: fmt.Sprintf(
+				"Crypto-agility score %d is below minimum required %d (grade: %s)",
+				summary.AgilityScore, p.MinAgility, summary.AgilityGrade,
+			),
+			Finding: nil,
+		})
 	}
 
 	return PolicyResult{
